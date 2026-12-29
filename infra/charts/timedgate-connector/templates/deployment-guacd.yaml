@@ -1,0 +1,113 @@
+{{- if .Values.guacd.enabled }}
+# Isolated Guacamole protocol renderer Deployment.
+# Runs with ZERO access to Connector mTLS certs, Vault credentials, cloud IAM identity,
+# Internet, DNS, IMDS, or VPC target hosts.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "timedgate-connector.fullname" . }}-guacd
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "timedgate-connector.guacdLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.guacd.replicas }}
+  revisionHistoryLimit: {{ .Values.guacd.revisionHistoryLimit }}
+  selector:
+    matchLabels:
+      {{- include "timedgate-connector.guacdSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.guacd.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "timedgate-connector.guacdLabels" . | nindent 8 }}
+        {{- with .Values.guacd.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "timedgate-connector.guacdServiceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.guacd.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.guacd.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.guacd.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      affinity:
+        {{- if .Values.guacd.affinity }}
+        {{- toYaml .Values.guacd.affinity | nindent 8 }}
+        {{- else }}
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "timedgate-connector.guacdSelectorLabels" . | nindent 20 }}
+                topologyKey: topology.kubernetes.io/zone
+        {{- end }}
+      containers:
+        - name: guacd
+          image: {{ include "timedgate-connector.guacdImage" . }}
+          imagePullPolicy: {{ .Values.guacd.image.pullPolicy }}
+          command:
+            - /opt/guacamole/sbin/guacd
+          args:
+            - "-b"
+            - "0.0.0.0"
+            - "-l"
+            - "4822"
+            - "-f"
+          ports:
+            - name: guacd
+              containerPort: 4822
+              protocol: TCP
+          env:
+            - name: HOME
+              value: "/tmp"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            tcpSocket:
+              port: 4822
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: 4822
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.guacd.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp-guacd
+              mountPath: /tmp
+      volumes:
+        - name: tmp-guacd
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.guacd.tmpTmpfsSize }}
+{{- end }}

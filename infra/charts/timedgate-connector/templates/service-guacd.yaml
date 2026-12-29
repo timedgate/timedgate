@@ -1,0 +1,20 @@
+{{- if .Values.guacd.enabled }}
+# Headless Service so CoreDNS returns backing guacd Pod IPs directly; the Connector's
+# allowedGuacdIPs check requires matching the guacd pod's source IP on target-bridge callbacks.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "timedgate-connector.fullname" . }}-guacd
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "timedgate-connector.guacdLabels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "timedgate-connector.guacdSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: guacd
+      protocol: TCP
+      port: 4822
+      targetPort: guacd
+{{- end }}

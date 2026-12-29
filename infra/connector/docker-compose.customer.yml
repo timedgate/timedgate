@@ -1,0 +1,111 @@
+# TimedGate Customer VPC Connector — Production Hardened Kit (v1.3.0)
+# - Zero inbound firewall ports required (outbound TCP :443 mTLS 1.3 only; supports corporate HTTPS_PROXY)
+# - Isolated guacamole/guacd:1.6.0 (digest-pinned, CVE-2024-35164 patched, HOME=/tmp on read-only rootfs) on internal: true bridge
+# - RAM-backed tmpfs volume for guac_ts typescripts (session output never touches persistent host disk)
+# - Reboot-proof mTLS certificate & JTI replay persistence (connector_certs volume) + automatic Day-23 rotation
+# - Bounded log rotation (10MB x 3) and strict CPU/memory/PID cgroup limits prevent noisy-neighbor exhaustion
+#
+# Quickstart:
+#   1. Create a 0600 `.env` file containing TG_ORG_ID, TG_ENROLL_TOKEN, TG_ALLOWED_CIDRS, and at least one
+#      customer approval trust anchor (TG_IDP_ISSUER+TG_IDP_JWKS_URL+TG_IDP_CLIENT_ID, TG_BYO_APPROVER_PUBKEY,
+#      or TG_WEBAUTHN_APPROVER_PUBKEYS), plus optional TG_S3_BUCKET / TG_SSH_CA_PRIVATE_KEY / vault allowlists.
+#      (Secret and customer-configurable vars are loaded directly via `env_file:` so they are never clobbered.)
+#   2. docker compose up -d
+#   3. docker compose exec connector /connector doctor
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  guacd:
+    image: guacamole/guacd:1.6.0@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f
+    restart: unless-stopped
+    stop_grace_period: 20s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    user: "1000:1000"
+    environment:
+      HOME: "/tmp"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 4822 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *default-logging
+    tmpfs:
+      - /tmp:size=64M,noexec,nosuid,nodev
+    volumes:
+      - guac_ts:/var/run/guac-ts:rw
+    networks:
+      - guacd_isolated
+
+  connector:
+    # Pinned to immutable Cosign-signed multi-arch (linux/amd64 + linux/arm64) SHA-256 digest
+    image: public.ecr.aws/y8q5z3n9/timedgate-connector@sha256:210832ee09a552abeebd2f807d000faadc298655b5544b8a8b834e36900c6c2b
+    restart: unless-stopped
+    stop_grace_period: 20s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 640m
+    cpus: 0.50
+    pids_limit: 256
+    user: "65532:1000"
+    logging: *default-logging
+    env_file:
+      - path: .env
+        required: false
+    # Keep only fixed container wiring and non-secret relay defaults here so secrets & customer overrides in `.env` are never clobbered.
+    environment:
+      GUACD_ADDR: "guacd:4822"
+      BRIDGE_ADVERTISE_HOST: "connector"
+      RELAY_MTLS_ADDR: "${RELAY_MTLS_ADDR:-tunnel-east.timedgate.com:443}"
+      RELAY_TLS_SERVER_NAME: "${RELAY_TLS_SERVER_NAME:-tunnel-east.timedgate.com}"
+      TG_CERT_STATE_DIR: "/var/lib/timedgate-certs"
+      RECORDINGS_DIR: "/var/run/recordings"
+      TYPESCRIPT_DIR: "/var/run/guac-ts"
+      TG_JTI_STORE_PATH: "/var/lib/timedgate-certs/jtis.json"
+    healthcheck:
+      test: ["CMD", "/connector", "healthcheck"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    tmpfs:
+      - /tmp:size=32M,noexec,nosuid,nodev
+      - /var/run/recordings:size=256M,uid=65532,gid=1000,mode=0700
+    volumes:
+      - connector_certs:/var/lib/timedgate-certs:rw
+      - guac_ts:/var/run/guac-ts:rw
+    depends_on:
+      guacd:
+        condition: service_healthy
+    networks:
+      - guacd_isolated
+      - vpc_egress
+
+networks:
+  # Isolated internal-only bridge: guacd cannot reach Internet, AWS IMDS (169.254.169.254), or VPC hosts directly.
+  guacd_isolated:
+    driver: bridge
+    internal: true
+  vpc_egress:
+    driver: bridge
+
+volumes:
+  connector_certs:
+  # RAM-backed tmpfs volume so SSH/RDP typescript buffers never persist on host disk.
+  guac_ts:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64m,uid=1000,gid=1000,mode=0770,noexec,nosuid,nodev"

@@ -1,0 +1,209 @@
+# TimedGate Customer VPC Connector — Production Helm Chart Values (v1.3.0)
+# Mirrors 100% of TimedGate's hardened Kubernetes security defaults:
+#   - Zero external inbound ports; outbound-only mTLS 1.3 (TCP :443)
+#   - Pod Security Standards `restricted` compliant (runAsNonRoot, readOnlyRootFilesystem,
+#     allowPrivilegeEscalation: false, capabilities.drop: [ALL], seccompProfile: RuntimeDefault)
+#   - Isolated guacd Deployment + headless Service with ZERO Internet/VPC/DNS/IMDS egress
+#   - Active/Active StatefulSet with per-pod 1Gi PVC for Day-23 auto-rotated mTLS certs & jtis.json
+#   - Read-only 0400 Secret mount for shared OpenSSH User CA private key
+
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
+# -----------------------------------------------------------------------------
+# Core TimedGate Workspace & Tunnel Configuration (rendered into ConfigMap)
+# NOTE: Non-secret defaults in the ConfigMap are loaded BEFORE `existingEnvSecret`
+# in `envFrom`, so any key placed in `existingEnvSecret` cleanly overrides these
+# defaults without `env:` shadowing.
+# -----------------------------------------------------------------------------
+
+# Workspace UUID (can alternatively be provided via `existingEnvSecret` as TG_ORG_ID)
+orgId: ""
+
+# Existing Kubernetes Secret containing sensitive bootstrap/runtime environment
+# variables (e.g. TG_ENROLL_TOKEN, TG_ORG_ID, TG_BYO_APPROVER_PUBKEY,
+# TG_WEBAUTHN_APPROVER_PUBKEYS, VAULT_TOKEN, OP_CONNECT_TOKEN).
+# Connector fails closed unless AT LEAST ONE customer approval trust anchor is configured.
+existingEnvSecret: "timedgate-connector-env"
+
+# Outbound mTLS 1.3 Relay & Control Plane endpoints (TCP :443 only)
+relayMtlsAddr: "tunnel-east.timedgate.com:443"
+relayTlsServerName: "tunnel-east.timedgate.com"
+apiBaseUrl: "https://api.timedgate.com"
+enrollUrl: "https://api.timedgate.com/v1/connectors/enroll"
+renewUrl: "https://api.timedgate.com/v1/connectors/renew"
+
+# Comma-separated RFC1918 / private VPC CIDRs the Connector is allowed to dial.
+# Cloud IMDS endpoints (169.254.169.254, fd00:ec2::254, 100.100.100.200) are always blocked.
+allowedCidrs: "10.0.0.0/8"
+
+# Concurrency, TTL ceiling, and SSH AST live-kill guardrails
+maxConcurrentSessions: 25
+localMaxTtlSec: 14400
+ipsAutoKill: false
+
+# Optional corporate outbound HTTP CONNECT proxy (cloud metadata calls bypass proxy)
+httpsProxy: ""
+
+# Customer Identity Provider (direct in-VPC OIDC JWKS approval verification)
+idp:
+  issuer: ""
+  clientId: ""
+  jwksUrl: ""
+
+# External Vault scoping, BYO AWS S3 Object Lock (WORM), and AWS tag auto-discovery
+vault:
+  prefix: "timedgate/"
+  allowedMounts: ""
+  gcpAllowedProjects: ""
+  azureAllowedVaults: ""
+  onePasswordAllowedVaults: ""
+  s3Bucket: ""
+  s3Region: ""
+  s3LockMode: "GOVERNANCE"
+  s3RetentionDays: 365
+  discoverAwsTags: false
+
+# Ephemeral OpenSSH User CA configuration (private key mounted read-only 0400)
+sshCa:
+  # Existing Secret holding the shared Ed25519 User CA private key across HA replicas
+  existingSecret: "timedgate-ssh-ca"
+  secretKey: "id_ed25519"
+  optional: true
+  # Optional comma-separated allowlist of permitted Linux principals (e.g. "ubuntu,ec2-user")
+  allowedPrincipals: ""
+  # Never mint root certificates unless explicitly enabled
+  allowRoot: false
+  # Disabled by default; set true ONLY if VS Code Remote-SSH / JetBrains loopback forwarding is needed
+  enableLoopbackForward: false
+
+# Live Shadowing cryptographic attestation (fail-closed read-only observer verification)
+shadowAttestPubkey: ""
+requireShadowProof: true
+
+# Additional non-secret ConfigMap key/value overrides
+extraConfigMapData: {}
+
+# -----------------------------------------------------------------------------
+# Workload: TimedGate VPC Connector (Active/Active StatefulSet)
+# -----------------------------------------------------------------------------
+connector:
+  replicas: 2
+  revisionHistoryLimit: 3
+  image:
+    repository: public.ecr.aws/y8q5z3n9/timedgate-connector
+    tag: ""
+    # Pinned to immutable multi-arch (linux/amd64 + linux/arm64) SHA-256 digest
+    digest: "sha256:210832ee09a552abeebd2f807d000faadc298655b5544b8a8b834e36900c6c2b"
+    pullPolicy: IfNotPresent
+  terminationGracePeriodSeconds: 25
+  # Sized >= 640Mi to accommodate RAM-backed tmpfs volumes (recordings 256Mi + /tmp 32Mi) without OOMKill
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      cpu: 500m
+      memory: 640Mi
+  # Per-replica persistent volume so Day-23 auto-rotated mTLS certs & jtis.json survive node drains
+  persistence:
+    enabled: true
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 1Gi
+  recordingsTmpfsSize: 256Mi
+  tmpTmpfsSize: 32Mi
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  # Defaults to preferred zone podAntiAffinity when left empty
+  affinity: {}
+
+# -----------------------------------------------------------------------------
+# Workload: Isolated Guacamole Protocol Renderer (guacd Deployment)
+# -----------------------------------------------------------------------------
+guacd:
+  enabled: true
+  replicas: 2
+  revisionHistoryLimit: 3
+  image:
+    repository: guacamole/guacd
+    tag: "1.6.0"
+    digest: "sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f"
+    pullPolicy: IfNotPresent
+  terminationGracePeriodSeconds: 20
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+  tmpTmpfsSize: 64Mi
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  # Defaults to preferred zone podAntiAffinity when left empty
+  affinity: {}
+
+# -----------------------------------------------------------------------------
+# ServiceAccounts & Cloud Workload Identity
+# -----------------------------------------------------------------------------
+serviceAccount:
+  create: true
+  # Optional explicit ServiceAccount name overrides
+  name: ""
+  guacdName: ""
+  # Keep false by default (least privilege).
+  # - AWS EKS IRSA: webhook projects web-identity token even with automountServiceAccountToken: false.
+  # - AWS EKS Pod Identity: uses agent at 169.254.170.23:80 (enable `networkPolicy.allowEksPodIdentityAgent: true`).
+  # - GCP GKE Workload Identity / Azure AKS Workload Identity: set `automountServiceAccountToken: true`.
+  # NOTE: The `guacd` ServiceAccount ALWAYS enforces `automountServiceAccountToken: false`.
+  automountServiceAccountToken: false
+  annotations: {}
+    # AWS EKS IRSA (matches TimedGate BYO CloudFormation `TimedGateConnectorRole-<region>`):
+    # eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/TimedGateConnectorRole-us-east-1
+    #
+    # GCP GKE Workload Identity:
+    # iam.gke.io/gcp-service-account: timedgate-connector@my-gcp-project.iam.gserviceaccount.com
+    #
+    # Azure AKS Workload Identity:
+    # azure.workload.identity/client-id: "00000000-0000-0000-0000-000000000000"
+  # Optional labels on the Connector ServiceAccount / Pod (e.g. `azure.workload.identity/use: "true"`)
+  labels: {}
+
+# -----------------------------------------------------------------------------
+# Zero-Trust Kubernetes NetworkPolicies
+# -----------------------------------------------------------------------------
+networkPolicy:
+  enabled: true
+  # Set true ONLY if using AWS EKS Pod Identity Agent (169.254.170.23:80).
+  # Keeps EC2 IMDSv4 (169.254.169.254/32) and IPv6 IMDS (fd00:ec2::254/128) blocked.
+  allowEksPodIdentityAgent: false
+  dnsNamespaceName: "kube-system"
+  dnsPodLabels:
+    k8s-app: kube-dns
+  # Private RFC1918 VPC target subnets permitted for SSH/RDP/PostgreSQL egress
+  targetCidrs:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+  targetPorts:
+    - 22
+    - 3389
+    - 5432
+  # Optional additional egress rules on the Connector NetworkPolicy (e.g. HashiCorp Vault :8200 or corporate HTTPS proxy)
+  extraEgress: []
+
+# -----------------------------------------------------------------------------
+# High Availability PodDisruptionBudgets
+# -----------------------------------------------------------------------------
+podDisruptionBudget:
+  enabled: true
+  connectorMinAvailable: 1
+  guacdMinAvailable: 1

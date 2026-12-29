@@ -1,0 +1,76 @@
+# Customer-overridable non-secret defaults loaded BEFORE `existingEnvSecret` in `envFrom`.
+# Any key set in `existingEnvSecret` cleanly overrides these defaults without `env:` shadowing.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "timedgate-connector.fullname" . }}-defaults
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "timedgate-connector.connectorLabels" . | nindent 4 }}
+data:
+  RELAY_MTLS_ADDR: {{ .Values.relayMtlsAddr | quote }}
+  RELAY_TLS_SERVER_NAME: {{ .Values.relayTlsServerName | quote }}
+  TG_API_BASE_URL: {{ .Values.apiBaseUrl | quote }}
+  TG_ENROLL_URL: {{ .Values.enrollUrl | quote }}
+  TG_RENEW_URL: {{ .Values.renewUrl | quote }}
+  {{- if .Values.orgId }}
+  TG_ORG_ID: {{ .Values.orgId | quote }}
+  {{- end }}
+  {{- if .Values.allowedCidrs }}
+  TG_ALLOWED_CIDRS: {{ .Values.allowedCidrs | quote }}
+  {{- end }}
+  TG_MAX_CONCURRENT_SESSIONS: {{ .Values.maxConcurrentSessions | quote }}
+  TG_LOCAL_MAX_TTL_SEC: {{ .Values.localMaxTtlSec | quote }}
+  TG_IPS_AUTO_KILL: {{ ternary "1" "0" .Values.ipsAutoKill | quote }}
+  TG_ENABLE_SSH_LOOPBACK_FORWARD: {{ ternary "1" "0" .Values.sshCa.enableLoopbackForward | quote }}
+  TG_ALLOW_ROOT_SSH_CA: {{ ternary "1" "0" .Values.sshCa.allowRoot | quote }}
+  {{- if .Values.sshCa.allowedPrincipals }}
+  TG_SSH_CA_ALLOWED_PRINCIPALS: {{ .Values.sshCa.allowedPrincipals | quote }}
+  {{- end }}
+  TG_REQUIRE_SHADOW_PROOF: {{ ternary "1" "0" .Values.requireShadowProof | quote }}
+  {{- if .Values.shadowAttestPubkey }}
+  TG_SHADOW_ATTEST_PUBKEY: {{ .Values.shadowAttestPubkey | quote }}
+  {{- end }}
+  {{- if .Values.httpsProxy }}
+  TG_HTTPS_PROXY: {{ .Values.httpsProxy | quote }}
+  {{- end }}
+  {{- if .Values.idp.issuer }}
+  TG_IDP_ISSUER: {{ .Values.idp.issuer | quote }}
+  {{- end }}
+  {{- if .Values.idp.clientId }}
+  TG_IDP_CLIENT_ID: {{ .Values.idp.clientId | quote }}
+  {{- end }}
+  {{- if .Values.idp.jwksUrl }}
+  TG_IDP_JWKS_URL: {{ .Values.idp.jwksUrl | quote }}
+  {{- end }}
+  {{- if .Values.vault.prefix }}
+  TG_VAULT_PREFIX: {{ .Values.vault.prefix | quote }}
+  {{- end }}
+  {{- if .Values.vault.allowedMounts }}
+  TG_VAULT_ALLOWED_MOUNTS: {{ .Values.vault.allowedMounts | quote }}
+  {{- end }}
+  {{- if .Values.vault.gcpAllowedProjects }}
+  TG_GCP_ALLOWED_PROJECTS: {{ .Values.vault.gcpAllowedProjects | quote }}
+  {{- end }}
+  {{- if .Values.vault.azureAllowedVaults }}
+  TG_AZ_ALLOWED_VAULTS: {{ .Values.vault.azureAllowedVaults | quote }}
+  {{- end }}
+  {{- if .Values.vault.onePasswordAllowedVaults }}
+  TG_1P_ALLOWED_VAULTS: {{ .Values.vault.onePasswordAllowedVaults | quote }}
+  {{- end }}
+  {{- if .Values.vault.s3Bucket }}
+  TG_S3_BUCKET: {{ .Values.vault.s3Bucket | quote }}
+  {{- end }}
+  {{- if .Values.vault.s3Region }}
+  TG_S3_REGION: {{ .Values.vault.s3Region | quote }}
+  {{- end }}
+  {{- if .Values.vault.s3Bucket }}
+  TG_S3_LOCK_MODE: {{ .Values.vault.s3LockMode | quote }}
+  TG_S3_RETENTION_DAYS: {{ .Values.vault.s3RetentionDays | quote }}
+  {{- end }}
+  {{- if .Values.vault.discoverAwsTags }}
+  TG_DISCOVER_AWS_TAGS: "1"
+  {{- end }}
+  {{- range $key, $val := .Values.extraConfigMapData }}
+  {{ $key }}: {{ $val | quote }}
+  {{- end }}

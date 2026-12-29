@@ -1,0 +1,27 @@
+TimedGate Customer VPC Connector ({{ .Chart.AppVersion }}) has been deployed!
+
+Release:   {{ .Release.Name }}
+Namespace: {{ .Release.Namespace }}
+Connector: StatefulSet/{{ include "timedgate-connector.fullname" . }} (replicas: {{ .Values.connector.replicas }})
+{{- if .Values.guacd.enabled }}
+Guacd:     Deployment/{{ include "timedgate-connector.fullname" . }}-guacd (replicas: {{ .Values.guacd.replicas }}, zero-egress isolated)
+{{- end }}
+
+1. Wait for Active/Active HA pods to become Ready:
+   kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "timedgate-connector.fullname" . }}
+{{- if .Values.guacd.enabled }}
+   kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "timedgate-connector.fullname" . }}-guacd
+{{- end }}
+
+2. Run the in-VPC trust-boundary & mTLS preflight check:
+   kubectl -n {{ .Release.Namespace }} exec statefulset/{{ include "timedgate-connector.fullname" . }} -c connector -- /connector doctor
+
+3. (Optional) Export your Ephemeral OpenSSH User CA public key to trust on Linux targets:
+   kubectl -n {{ .Release.Namespace }} exec statefulset/{{ include "timedgate-connector.fullname" . }} -c connector -- /connector ssh-ca-pubkey
+
+4. (Optional) Verify the Connector container image signature offline via Sigstore Cosign:
+   cosign verify --key https://timedgate.com/downloads/cosign.pub \
+     {{ include "timedgate-connector.connectorImage" . }}
+
+NOTE: The Connector fails closed unless `{{ .Values.existingEnvSecret }}` exists with `TG_ENROLL_TOKEN`
+(and at least one customer approval trust anchor: `idp.*` OIDC JWKS, `TG_BYO_APPROVER_PUBKEY`, or `TG_WEBAUTHN_APPROVER_PUBKEYS`).

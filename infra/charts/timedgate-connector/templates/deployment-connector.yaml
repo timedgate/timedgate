@@ -1,0 +1,178 @@
+# Active/Active StatefulSet for the TimedGate VPC Connector.
+# Uses per-pod PersistentVolumeClaims (1Gi default) so Day-23 auto-rotated SPIFFE mTLS
+# certificates and the single-use `jtis.json` replay store survive node drains cleanly.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "timedgate-connector.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "timedgate-connector.connectorLabels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "timedgate-connector.fullname" . }}-headless
+  podManagementPolicy: Parallel
+  replicas: {{ .Values.connector.replicas }}
+  revisionHistoryLimit: {{ .Values.connector.revisionHistoryLimit }}
+  selector:
+    matchLabels:
+      {{- include "timedgate-connector.connectorSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.connector.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "timedgate-connector.connectorLabels" . | nindent 8 }}
+        {{- with .Values.serviceAccount.labels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.connector.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "timedgate-connector.connectorServiceAccountName" . }}
+      # Inherits automountServiceAccountToken from ServiceAccount so flipping
+      # serviceAccount.automountServiceAccountToken enables GKE/Azure Workload Identity cleanly.
+      terminationGracePeriodSeconds: {{ .Values.connector.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+        fsGroup: 65532
+      {{- with .Values.connector.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.connector.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      affinity:
+        {{- if .Values.connector.affinity }}
+        {{- toYaml .Values.connector.affinity | nindent 8 }}
+        {{- else }}
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "timedgate-connector.connectorSelectorLabels" . | nindent 20 }}
+                topologyKey: topology.kubernetes.io/zone
+        {{- end }}
+      containers:
+        - name: connector
+          image: {{ include "timedgate-connector.connectorImage" . }}
+          imagePullPolicy: {{ .Values.connector.image.pullPolicy }}
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          envFrom:
+            - configMapRef:
+                name: {{ include "timedgate-connector.fullname" . }}-defaults
+            {{- if .Values.existingEnvSecret }}
+            - secretRef:
+                name: {{ .Values.existingEnvSecret }}
+            {{- end }}
+          # Keep only immutable pod-wiring variables in `env:` so customer overrides in `existingEnvSecret` are never shadowed.
+          env:
+            - name: TG_REPLICA_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: BRIDGE_ADVERTISE_HOST
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            {{- if .Values.guacd.enabled }}
+            - name: GUACD_ADDR
+              value: {{ printf "%s-guacd:4822" (include "timedgate-connector.fullname" .) | quote }}
+            {{- end }}
+            - name: TG_CERT_STATE_DIR
+              value: "/var/lib/timedgate-certs"
+            - name: RECORDINGS_DIR
+              value: "/var/run/recordings"
+            - name: TG_JTI_STORE_PATH
+              value: "/var/lib/timedgate-certs/jtis.json"
+            {{- if .Values.sshCa.existingSecret }}
+            - name: TG_SSH_CA_KEY_FILE
+              value: {{ printf "/var/run/secrets/timedgate-ssh-ca/%s" .Values.sshCa.secretKey | quote }}
+            {{- end }}
+          readinessProbe:
+            exec:
+              command:
+                - /connector
+                - healthcheck
+                - --ready
+            initialDelaySeconds: 8
+            periodSeconds: 15
+            timeoutSeconds: 4
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+                - /connector
+                - healthcheck
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.connector.resources | nindent 12 }}
+          volumeMounts:
+            - name: connector-certs
+              mountPath: /var/lib/timedgate-certs
+            - name: recordings-ram
+              mountPath: /var/run/recordings
+            - name: tmp-connector
+              mountPath: /tmp
+            {{- if .Values.sshCa.existingSecret }}
+            - name: ssh-ca-key
+              mountPath: /var/run/secrets/timedgate-ssh-ca
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: recordings-ram
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.connector.recordingsTmpfsSize }}
+        - name: tmp-connector
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.connector.tmpTmpfsSize }}
+        {{- if not .Values.connector.persistence.enabled }}
+        - name: connector-certs
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.sshCa.existingSecret }}
+        - name: ssh-ca-key
+          secret:
+            secretName: {{ .Values.sshCa.existingSecret }}
+            defaultMode: 0400
+            optional: {{ .Values.sshCa.optional }}
+        {{- end }}
+  {{- if .Values.connector.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: connector-certs
+      spec:
+        accessModes:
+          {{- toYaml .Values.connector.persistence.accessModes | nindent 10 }}
+        {{- if .Values.connector.persistence.storageClass }}
+        storageClassName: {{ .Values.connector.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.connector.persistence.size }}
+  {{- end }}

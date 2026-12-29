@@ -1,0 +1,12 @@
+# Headless Service backing the TimedGate VPC Connector StatefulSet.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "timedgate-connector.fullname" . }}-headless
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "timedgate-connector.connectorLabels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "timedgate-connector.connectorSelectorLabels" . | nindent 4 }}

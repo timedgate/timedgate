@@ -1,0 +1,25 @@
+# Binaries & build outputs
+bin/
+dist/
+*.exe
+*.out
+*.test
+
+# Coverage & profiling
+coverage.txt
+*.prof
+
+# Terraform local caches
+**/.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+override.tf
+override.tf.json
+
+# Environment & OS files
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

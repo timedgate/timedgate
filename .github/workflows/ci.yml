@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-verify:
+    name: Go Vet, Race Suite, Fuzz, Cross-Compile & Vulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+          cache: true
+
+      - name: Verify Go modules & tidy state
+        run: |
+          go mod verify
+          go vet ./pkg/... ./services/...
+
+      - name: Unit, cryptographic, wire-protocol & AST suite (race detector)
+        run: go test -race ./pkg/... ./services/...
+
+      - name: Fuzz smoke test (5 untrusted-input parsers, 3s each)
+        run: |
+          set -euo pipefail
+          for pkg in \
+            ./pkg/grant \
+            ./services/cli/cmd/tg \
+            ./services/connector/internal/pgproxy \
+            ./services/connector/internal/guacfilter \
+            ./services/connector/internal/livewatch; do
+            echo "=== Fuzzing $pkg (3s) ==="
+            go test -run=^$ -fuzz=^Fuzz -fuzztime=3s "$pkg"
+          done
+
+      - name: Cross-compile tg CLI (5 platforms) & VPC Connector (linux/amd64, linux/arm64)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/tg-darwin-arm64 ./services/cli/cmd/tg
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/tg-darwin-amd64 ./services/cli/cmd/tg
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/tg-linux-amd64 ./services/cli/cmd/tg
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/tg-linux-arm64 ./services/cli/cmd/tg
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/tg-windows-amd64.exe ./services/cli/cmd/tg
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/connector-linux-amd64 ./services/connector/cmd/connector
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/connector-linux-arm64 ./services/connector/cmd/connector
+          ./dist/tg-linux-amd64 --version
+          sh -n scripts/install.sh
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform Provider unit, protocol v6 acceptance & terraform validate E2E
+        working-directory: infra/terraform-provider-timedgate
+        run: |
+          set -euo pipefail
+          go mod verify
+          go test -v ./...
+          MIRROR_DIR="$HOME/.terraform.d/plugins/timedgate.com/timedgate/timedgate/1.3.0/linux_amd64"
+          mkdir -p "$MIRROR_DIR"
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=1.3.0" -o "${MIRROR_DIR}/terraform-provider-timedgate_v1.3.0" .
+          TF_E2E_DIR="$(mktemp -d)"
+          cp examples/main.tf "${TF_E2E_DIR}/main.tf"
+          terraform -chdir="${TF_E2E_DIR}" init -backend=false
+          terraform -chdir="${TF_E2E_DIR}" validate
+          rm -rf "${TF_E2E_DIR}"
+
+      - name: Go vulnerability scan (govulncheck)
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./pkg/... ./services/...

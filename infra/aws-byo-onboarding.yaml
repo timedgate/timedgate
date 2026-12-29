@@ -1,0 +1,359 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  TimedGate 90-Second Enterprise BYO AWS Onboarding Stack.
+  Provisions: (1) WORM S3 Recording Bucket with Object Lock, Block Public Access, SSE-KMS & HTTP Range CORS;
+  (2) Strictly Write-Only Connector IAM Role (PutObject + scoped timedgate/* Secrets Manager + optional Discovery/EKS IRSA);
+  (3) Strictly Read-Only Cross-Account Auditor IAM Role with mandatory sts:ExternalId Confused-Deputy protection.
+
+Parameters:
+  TimedGateOrgId:
+    Type: String
+    AllowedPattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+    ConstraintDescription: Must be a valid canonical UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
+    Description: Your TimedGate Organization UUID
+  TimedGateExternalId:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    MaxLength: 256
+    AllowedPattern: '^[A-Za-z0-9_+=,.@:/-]{32,256}$'
+    ConstraintDescription: Must be 32-256 characters using only [A-Za-z0-9_+=,.@:/-].
+    Description: Unique 256-bit sts:ExternalId generated in your TimedGate Admin Console
+  TimedGateAuditorPrincipalArn:
+    Type: String
+    Default: arn:aws:iam::465146040742:role/timedgate-auditor-reader
+    AllowedPattern: '^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9_+=,.@/-]+$'
+    ConstraintDescription: Must be a valid AWS IAM Role ARN (arn:aws:iam::<12-digit-account-id>:role/<role-name>).
+    Description: TimedGate isolated read-only Auditor IAM Role ARN in us-east-1
+  TimedGateAppOrigin:
+    Type: String
+    Default: https://app.timedgate.com
+    AllowedPattern: '^https://[A-Za-z0-9.-]+(:[0-9]+)?$'
+    ConstraintDescription: Must be an HTTPS origin without a trailing slash (e.g. https://app.timedgate.com).
+    Description: Allowed CORS origin for direct browser .guac HTTP Range playback
+  ObjectLockRetentionDays:
+    Type: Number
+    Default: 365
+    MinValue: 30
+    MaxValue: 2555
+    Description: Default WORM Object Lock retention in days (365 for SOC 2; up to 2555 for 7-year HIPAA/FINRA)
+  ObjectLockMode:
+    Type: String
+    Default: GOVERNANCE
+    AllowedValues:
+      - GOVERNANCE
+      - COMPLIANCE
+    Description: S3 Object Lock retention mode (GOVERNANCE for SOC 2; COMPLIANCE for strict WORM HIPAA/FINRA immutability)
+  VaultSecretPrefix:
+    Type: String
+    Default: timedgate/
+    AllowedPattern: '^[A-Za-z0-9/_+=.@-]{1,64}/$'
+    ConstraintDescription: Must be 1-64 safe characters ending with a trailing slash (e.g. timedgate/).
+    Description: Secrets Manager prefix accessible to the local TimedGate Connector
+  EnableAutoDiscovery:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: Optional read-only EC2/RDS tag discovery (ec2:DescribeInstances, rds:DescribeDBInstances, tag:GetResources)
+  EksOidcProviderArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(|arn:aws:iam::[0-9]{12}:oidc-provider/[A-Za-z0-9._:/-]+)$'
+    ConstraintDescription: Leave blank unless enabling EKS IRSA; otherwise supply the EKS IAM OIDC Provider ARN.
+    Description: Optional AWS EKS OIDC Provider ARN for IRSA (leave blank if using EC2, ECS, or EKS Pod Identity)
+  EksOidcProviderHost:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(|oidc\.eks\.[a-z0-9-]+\.amazonaws\.com/id/[A-Z0-9]+)$'
+    ConstraintDescription: Leave blank unless enabling EKS IRSA; format oidc.eks.<region>.amazonaws.com/id/<ID>.
+    Description: Optional AWS EKS OIDC Provider host path without https:// (required if EksOidcProviderArn is set)
+  EksServiceAccountSubject:
+    Type: String
+    Default: system:serviceaccount:timedgate:timedgate-connector
+    AllowedPattern: '^system:serviceaccount:[a-z0-9-]+:[a-z0-9-]+$'
+    ConstraintDescription: Must match system:serviceaccount:<namespace>:<serviceaccount>.
+    Description: Kubernetes ServiceAccount subject allowed to assume ConnectorRole when EKS IRSA is enabled
+
+Conditions:
+  WithAutoDiscovery: !Equals [!Ref EnableAutoDiscovery, 'true']
+  WithEksIrsa: !And
+    - !Not [!Equals [!Ref EksOidcProviderArn, '']]
+    - !Not [!Equals [!Ref EksOidcProviderHost, '']]
+
+Resources:
+  # 1. Customer-Managed KMS Key for Recording Encryption (retained on stack delete/replace so WORM recordings stay decryptable!)
+  RecordingKmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub 'TimedGate BYO Recording CMK for org ${TimedGateOrgId}'
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountRootAdmin
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowConnectorEncryptOnly
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt ConnectorRole.Arn
+            Action:
+              - kms:GenerateDataKey
+              - kms:Encrypt
+              - kms:Decrypt
+            Resource: '*'
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub 's3.${AWS::Region}.amazonaws.com'
+          - Sid: AllowAuditorDecryptOnly
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt ReadOnlyAuditorRole.Arn
+            Action:
+              - kms:Decrypt
+            Resource: '*'
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub 's3.${AWS::Region}.amazonaws.com'
+
+  # 2. Immutable WORM Recording S3 Bucket (Object Lock + BucketOwnerEnforced + HTTP Range CORS for <1s Seek)
+  RecordingBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'timedgate-recordings-${AWS::AccountId}-${AWS::Region}'
+      ObjectLockEnabled: true
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule:
+          DefaultRetention:
+            Mode: !Ref ObjectLockMode
+            Days: !Ref ObjectLockRetentionDays
+      VersioningConfiguration:
+        Status: Enabled
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref RecordingKmsKey
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins:
+              - !Ref TimedGateAppOrigin
+            AllowedMethods:
+              - GET
+              - HEAD
+            AllowedHeaders:
+              - Range
+              - If-None-Match
+            ExposedHeaders:
+              - Content-Range
+              - Content-Length
+              - Accept-Ranges
+              - ETag
+            MaxAge: 3600
+
+  RecordingBucketTlsOnlyPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref RecordingBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnforceTLSOnly
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt RecordingBucket.Arn
+              - !Sub '${RecordingBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  # 3. Local Connector Role (policies attached separately below to keep CFN dependency graph strictly acyclic!)
+  ConnectorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'TimedGateConnectorRole-${AWS::Region}'
+      AssumeRolePolicyDocument: !If
+        - WithEksIrsa
+        - !Sub |
+          {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": { "Service": "ec2.amazonaws.com" },
+                "Action": "sts:AssumeRole"
+              },
+              {
+                "Effect": "Allow",
+                "Principal": { "Service": "ecs-tasks.amazonaws.com" },
+                "Action": "sts:AssumeRole",
+                "Condition": {
+                  "StringEquals": { "aws:SourceAccount": "${AWS::AccountId}" }
+                }
+              },
+              {
+                "Effect": "Allow",
+                "Principal": { "Service": "pods.eks.amazonaws.com" },
+                "Action": ["sts:AssumeRole", "sts:TagSession"],
+                "Condition": {
+                  "StringEquals": { "aws:SourceAccount": "${AWS::AccountId}" }
+                }
+              },
+              {
+                "Effect": "Allow",
+                "Principal": { "Federated": "${EksOidcProviderArn}" },
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                  "StringEquals": {
+                    "${EksOidcProviderHost}:aud": "sts.amazonaws.com",
+                    "${EksOidcProviderHost}:sub": "${EksServiceAccountSubject}"
+                  }
+                }
+              }
+            ]
+          }
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: ec2.amazonaws.com
+              Action: sts:AssumeRole
+            - Effect: Allow
+              Principal:
+                Service: ecs-tasks.amazonaws.com
+              Action: sts:AssumeRole
+              Condition:
+                StringEquals:
+                  aws:SourceAccount: !Ref 'AWS::AccountId'
+            - Effect: Allow
+              Principal:
+                Service: pods.eks.amazonaws.com
+              Action:
+                - sts:AssumeRole
+                - sts:TagSession
+              Condition:
+                StringEquals:
+                  aws:SourceAccount: !Ref 'AWS::AccountId'
+
+  ConnectorLeastPrivilegePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: TimedGateConnectorLeastPrivilege
+      Roles:
+        - !Ref ConnectorRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: WriteOnlyRecordings
+            Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:PutObjectRetention
+              - s3:AbortMultipartUpload
+              - s3:ListMultipartUploadParts
+            Resource: !Sub '${RecordingBucket.Arn}/sessions/${TimedGateOrgId}/*'
+          - Sid: ScopedVaultReadOnly
+            Effect: Allow
+            Action:
+              - secretsmanager:GetSecretValue
+            Resource: !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${VaultSecretPrefix}*'
+            Condition:
+              StringEquals:
+                aws:ResourceTag/timedgate-managed: 'true'
+
+  ConnectorAutoDiscoveryPolicy:
+    Type: AWS::IAM::Policy
+    Condition: WithAutoDiscovery
+    Properties:
+      PolicyName: TimedGateConnectorReadOnlyDiscovery
+      Roles:
+        - !Ref ConnectorRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ReadOnlyTagDiscovery
+            Effect: Allow
+            Action:
+              - ec2:DescribeInstances
+              - rds:DescribeDBInstances
+              - tag:GetResources
+            Resource: '*'
+
+  ConnectorInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref ConnectorRole
+
+  # 4. Cross-Account Read-Only Auditor Role (Zero Write/Delete + Mandatory sts:ExternalId)
+  ReadOnlyAuditorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'TimedGateReadOnlyAuditorRole-${AWS::Region}'
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref TimedGateAuditorPrincipalArn
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref TimedGateExternalId
+
+  ReadOnlyAuditorS3Policy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: TimedGateReadOnlyPlaybackAndAI
+      Roles:
+        - !Ref ReadOnlyAuditorRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ReadOnlyRecordings
+            Effect: Allow
+            Action:
+              - s3:GetObject
+            Resource: !Sub '${RecordingBucket.Arn}/sessions/${TimedGateOrgId}/*'
+
+Outputs:
+  RecordingBucketName:
+    Description: Paste into TimedGate Admin Console -> BYO S3 Bucket
+    Value: !Ref RecordingBucket
+  ReadOnlyAuditorRoleArn:
+    Description: Paste into TimedGate Admin Console -> Cross-Account Auditor Role ARN
+    Value: !GetAtt ReadOnlyAuditorRole.Arn
+  ConnectorRoleArn:
+    Description: Attach this IAM Role / Instance Profile to your Connector EC2/ECS/EKS workload
+    Value: !GetAtt ConnectorRole.Arn
+  ConnectorInstanceProfileArn:
+    Description: EC2 Instance Profile ARN for zero-static-key Connector deployment
+    Value: !GetAtt ConnectorInstanceProfile.Arn
