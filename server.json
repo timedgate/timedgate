@@ -1,0 +1,41 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "name": "io.github.timedgate/timedgate",
+  "description": "Zero-Custody PAM MCP server: time-boxed, wire-enforced read-only PostgreSQL & AST-verified SSH diagnostics with local PII/secret scrubbing.",
+  "status": "active",
+  "repository": {
+    "url": "https://github.com/timedgate/timedgate",
+    "source": "github"
+  },
+  "version": "1.3.0",
+  "packages": [
+    {
+      "registry_type": "binary",
+      "identifier": "github.com/timedgate/timedgate/services/cli/cmd/tg",
+      "version": "1.3.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "package_arguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environment_variables": [
+        {
+          "name": "TG_TOKEN",
+          "description": "Sponsored AI Agent token (tg_agt_*, <=60m max grant TTL, forced read-only SQL) or engineer session token.",
+          "is_required": false,
+          "is_secret": true
+        },
+        {
+          "name": "TG_API_URL",
+          "description": "TimedGate Control Plane URL (defaults to https://api.timedgate.com).",
+          "is_required": false,
+          "is_secret": false
+        }
+      ]
+    }
+  ]
+}

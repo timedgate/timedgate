@@ -46,6 +46,26 @@ curl -fsSL https://timedgate.com/install.sh | sh
 
 You can inspect the installer at [`scripts/install.sh`](./scripts/install.sh) and checksums at `https://timedgate.com/downloads/tg-SHA256SUMS.txt`.
 
+## Claude Code & Cursor MCP Server (`tg mcp`)
+
+Add `tg mcp` to your Claude Code (`~/.claude.json`), Cursor (`~/.cursor/mcp.json`), or Claude Desktop configuration to give AI coding agents time-boxed, wire-enforced read-only PostgreSQL (`timedgate_query_postgres`) and `mvdan.cc/sh` AST-verified SSH diagnostic tools (`timedgate_exec_ssh_diagnostic`) with local workstation PII/secret scrubbing:
+
+```json
+{
+  "mcpServers": {
+    "timedgate": {
+      "command": "tg",
+      "args": ["mcp"],
+      "env": {
+        "TG_TOKEN": "tg_agt_your_sponsored_agent_token"
+      }
+    }
+  }
+}
+```
+
+Exposed MCP tools: `timedgate_list_targets`, `timedgate_request_access`, `timedgate_query_postgres`, and `timedgate_exec_ssh_diagnostic`.
+
 ## Build or Deploy the VPC Connector
 
 ### Build the distroless Connector container from source
