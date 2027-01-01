@@ -1,33 +1,28 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
   "name": "io.github.timedgate/timedgate",
-  "description": "Zero-Custody PAM MCP server: time-boxed, wire-enforced read-only PostgreSQL & AST-verified SSH diagnostics with local PII/secret scrubbing.",
+  "description": "TimedGate MCP server (tg mcp): time-boxed, end-to-end encrypted read-only PostgreSQL and SSH diagnostics with local PII pattern redaction.",
   "status": "active",
   "repository": {
     "url": "https://github.com/timedgate/timedgate",
     "source": "github"
   },
   "version": "1.3.0",
+  "remotes": [],
   "packages": [
     {
-      "registry_type": "binary",
-      "identifier": "github.com/timedgate/timedgate/services/cli/cmd/tg",
+      "registry_type": "oci",
+      "identifier": "public.ecr.aws/y8q5z3n9/timedgate-connector",
       "version": "1.3.0",
       "transport": {
         "type": "stdio"
       },
-      "package_arguments": [
-        {
-          "type": "positional",
-          "value": "mcp"
-        }
-      ],
       "environment_variables": [
         {
-          "name": "TG_TOKEN",
-          "description": "Sponsored AI Agent token (tg_agt_*, <=60m max grant TTL, forced read-only SQL) or engineer session token.",
+          "name": "TG_CONFIG_FILE",
+          "description": "Path to 0600 credentials file written by `tg login --token-stdin` for a sponsored agent token (tg_agt_*, <=60m max TTL, read-only SQL).",
           "is_required": false,
-          "is_secret": true
+          "is_secret": false
         },
         {
           "name": "TG_API_URL",
