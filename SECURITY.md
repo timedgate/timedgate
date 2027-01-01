@@ -43,5 +43,5 @@ See also `https://timedgate.com/.well-known/security.txt`.
   Source published at `https://github.com/timedgate/terraform-provider-timedgate` and verified by `terraform init` via `source = "timedgate.com/timedgate/timedgate"` (GPG key ID `0F53EAE7E77F133D`, public key at `https://timedgate.com/downloads/terraform/timedgate-terraform-gpg.pub`).
 - **Public Sandbox Demo Evidence Ed25519 Key (`timedgate.com/trust/`):**
   - Endpoint: `https://timedgate.com/.well-known/timedgate-sandbox.pub`
-  - Raw 32-byte Ed25519 Public Key SHA-256: `sha256:2057ee37258c18ec833412b1f47b33041cd1a90c99bf44079c2a21f73e4beb34`
+  - Raw 32-byte Ed25519 Public Key SHA-256: `sha256:86fabb5dc82acbad08d89d33f50cd4f95ec8628c7345d47644bb1ce3fad7eccd`
   - Used exclusively to sign public sandbox demo bundles (`"sandbox": true`, `"key_purpose": "public_sandbox"`). Live customer evidence bundles are signed with workspace/control-plane attestation keys (`https://api.timedgate.com/v1/public/attestation-key`).
