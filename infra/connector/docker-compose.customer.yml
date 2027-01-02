@@ -1,4 +1,4 @@
-# TimedGate Customer VPC Connector — Production Hardened Kit (v1.3.0)
+# TimedGate Customer VPC Connector: Production Hardened Kit (v1.4.0)
 # - Zero inbound firewall ports required (outbound TCP :443 mTLS 1.3 only; supports corporate HTTPS_PROXY)
 # - Isolated guacamole/guacd:1.6.0 (digest-pinned, CVE-2024-35164 patched, HOME=/tmp on read-only rootfs) on internal: true bridge
 # - RAM-backed tmpfs volume for guac_ts typescripts (session output never touches persistent host disk)
@@ -49,7 +49,7 @@ services:
 
   connector:
     # Pinned to immutable Cosign-signed multi-arch (linux/amd64 + linux/arm64) SHA-256 digest
-    image: public.ecr.aws/y8q5z3n9/timedgate-connector@sha256:210832ee09a552abeebd2f807d000faadc298655b5544b8a8b834e36900c6c2b
+    image: public.ecr.aws/y8q5z3n9/timedgate-connector@sha256:6aea99ae21a9d19793a2b8ef379e275f6848fa0e54e6461bbdb4a4dd9bf5ce75
     restart: unless-stopped
     stop_grace_period: 20s
     read_only: true

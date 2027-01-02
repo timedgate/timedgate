@@ -1,4 +1,4 @@
-# TimedGate Customer VPC Connector — Production Helm Chart Values (v1.3.0)
+# TimedGate Customer VPC Connector — Production Helm Chart Values (v1.4.0)
 # Mirrors 100% of TimedGate's hardened Kubernetes security defaults:
 #   - Zero external inbound ports; outbound-only mTLS 1.3 (TCP :443)
 #   - Pod Security Standards `restricted` compliant (runAsNonRoot, readOnlyRootFilesystem,
@@ -96,7 +96,7 @@ connector:
     repository: public.ecr.aws/y8q5z3n9/timedgate-connector
     tag: ""
     # Pinned to immutable multi-arch (linux/amd64 + linux/arm64) SHA-256 digest
-    digest: "sha256:210832ee09a552abeebd2f807d000faadc298655b5544b8a8b834e36900c6c2b"
+    digest: "sha256:6aea99ae21a9d19793a2b8ef379e275f6848fa0e54e6461bbdb4a4dd9bf5ce75"
     pullPolicy: IfNotPresent
   terminationGracePeriodSeconds: 25
   # Sized >= 640Mi to accommodate RAM-backed tmpfs volumes (recordings 256Mi + /tmp 32Mi) without OOMKill

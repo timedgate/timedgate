@@ -1,4 +1,4 @@
-# TimedGate Customer VPC Connector: Production Helm Chart (`v1.3.0`)
+# TimedGate Customer VPC Connector: Production Helm Chart (`v1.4.0`)
 
 Hardened, outbound-only Kubernetes Helm chart for deploying the **TimedGate Zero-Custody PAM VPC Connector** and isolated **Guacamole (`guacd`)** browser protocol renderer.
 
@@ -42,7 +42,7 @@ kubectl -n timedgate create secret generic timedgate-connector-env \
   --from-literal=TG_BYO_APPROVER_PUBKEY="<optional-ed25519-pubkey>"
 
 # 4. Install the Helm chart
-helm upgrade --install timedgate-connector https://timedgate.com/downloads/timedgate-connector-1.3.0.tgz \
+helm upgrade --install timedgate-connector https://timedgate.com/downloads/timedgate-connector-1.4.0.tgz \
   --namespace timedgate \
   --set allowedCidrs="10.0.0.0/8" \
   --set idp.issuer="https://<your-idp>" \

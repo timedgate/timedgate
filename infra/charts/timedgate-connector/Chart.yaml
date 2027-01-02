@@ -1,13 +1,13 @@
 # Copyright 2026 Jyngle Technologies Private Limited (SPDX-License-Identifier: Apache-2.0)
 apiVersion: v2
 name: timedgate-connector
-description: Hardened, outbound-only Zero-Custody PAM VPC Connector and isolated Guacamole protocol renderer for Kubernetes.
+description: Hardened, outbound-only TimedGate PAM VPC Connector (with PostgreSQL Guarded DML & Rewind) and isolated Guacamole 1.6.0 protocol renderer for Kubernetes.
 type: application
-version: 1.3.0
-appVersion: "1.3.0"
+version: 1.4.0
+appVersion: "1.4.0"
 kubeVersion: ">=1.25.0-0"
 home: https://timedgate.com
-icon: https://timedgate.com/favicon.svg
+icon: https://timedgate.com/icon.png
 sources:
   - https://github.com/timedgate/timedgate
   - https://timedgate.com/docs/connector-and-vaults/
@@ -23,7 +23,7 @@ annotations:
       url: https://timedgate.com/trust/
   artifacthub.io/images: |
     - name: timedgate-connector
-      image: public.ecr.aws/y8q5z3n9/timedgate-connector:v1.3.0
+      image: public.ecr.aws/y8q5z3n9/timedgate-connector:v1.4.0
     - name: guacd
       image: docker.io/guacamole/guacd:1.6.0
 keywords:
