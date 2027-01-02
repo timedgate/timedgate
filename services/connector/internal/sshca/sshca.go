@@ -90,8 +90,11 @@ func readPrivateKeyFileStrict(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("SSH CA private key %s has insecure permissions %#o (must be 0600 or stricter)", path, fi.Mode().Perm())
+	perm := fi.Mode().Perm()
+	// Permit owner-only modes (0600, 0400) and read-only Kubernetes fsGroup Secret projection (0440),
+	// while rejecting any world permissions or any group write/exec bits (e.g. 0640, 0644, 0660).
+	if perm&0o077 != 0 && perm != 0o440 {
+		return nil, fmt.Errorf("SSH CA private key %s has insecure permissions %#o (must be 0600, 0400, or read-only K8s Secret 0440)", path, perm)
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {

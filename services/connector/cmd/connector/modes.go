@@ -933,13 +933,13 @@ func (rt *Runtime) handlePostgresProxyWithFlags(stream net.Conn, g *grant.GrantP
 				Code:        "E2EE_REQUIRED",
 				Title:       "End-to-end encryption required",
 				Detail:      "Connector requires FlagE2EE on all cli_postgres streams (TG_REQUIRE_PG_E2EE=1).",
-				Remediation: "Upgrade tg CLI to v1.3.0 and retry.",
+				Remediation: "Upgrade tg CLI to v1.4.0 and retry.",
 				Retryable:   false,
 			})
 			triggerKill("e2ee_required")
 			return
 		}
-		log.Printf("[connector] legacy plaintext cli_postgres stream (FlagE2EE not set; upgrade tg CLI to v1.3.0) jti=%s stream=%s", g.JTI, sessionKey)
+		log.Printf("[connector] legacy plaintext cli_postgres stream (FlagE2EE not set; upgrade tg CLI to v1.4.0) jti=%s stream=%s", g.JTI, sessionKey)
 	}
 
 	pgReason, _ = pgproxy.ServeSession(pgClientConn, targetConn, pgproxy.Options{
@@ -953,6 +953,22 @@ func (rt *Runtime) handlePostgresProxyWithFlags(stream net.Conn, g *grant.GrantP
 		AutoKillCrit:     g.AutoKillCritical,
 		UseUpstreamTLS:   os.Getenv("TG_PG_DISABLE_UPSTREAM_TLS") != "1",
 		KillCh:           killCh,
+		WritePolicy:      g.DBWritePolicy,
+		ActiveGrant:      g,
+		GrantVerifier:    rt.verifier,
+		OnApprovalHold: func(h pgproxy.ApprovalHoldNotice) pgproxy.ApprovalHoldNotice {
+			return rt.registerConnectorApprovalHold(&sessGrant, h)
+		},
+		OnRewindBundle: func(art *pgproxy.SealedRewindArtifact) error {
+			err := rt.uploadAndRegisterRewindBundle(&sessGrant, art)
+			if err == nil && art != nil {
+				logMu.Lock()
+				fmt.Fprintf(&sqlLog, "[%dms] [REWIND_SEALED] rewind_id=%s rows=%d sha256=%s\n",
+					time.Since(sessionStart).Milliseconds(), art.Bundle.RewindID, art.Bundle.TotalRows, art.GzipSHA256Hex)
+				logMu.Unlock()
+			}
+			return err
+		},
 		OnQuery: func(elapsedMs int64, sqlText string, blocked bool, critical bool) {
 			if idleTimer != nil && idleDur > 0 {
 				idleTimer.Reset(idleDur)
@@ -974,6 +990,215 @@ func (rt *Runtime) handlePostgresProxyWithFlags(stream net.Conn, g *grant.GrantP
 		},
 	})
 	clear(dbPass)
+}
+
+func (rt *Runtime) registerConnectorApprovalHold(g *grant.GrantPayload, h pgproxy.ApprovalHoldNotice) pgproxy.ApprovalHoldNotice {
+	if rt.apiBaseURL == "" || rt.clientCertPEM == nil || rt.clientSigner == nil || g == nil {
+		return h
+	}
+	certPEM := string(rt.clientCertPEM())
+	signer := rt.clientSigner()
+	if certPEM == "" || signer == nil {
+		return h
+	}
+	body, err := json.Marshal(map[string]any{
+		"client_cert_pem":  certPEM,
+		"session_jti":      g.JTI,
+		"target_id":        g.TargetID,
+		"actor_email":      g.ContractorEmail,
+		"table":            h.Table,
+		"op":               h.Op,
+		"sql_sha256":       h.SQLSHA256,
+		"candidate_rows":   h.CandidateRows,
+		"affected_columns": h.AffectedColumns,
+	})
+	if err != nil {
+		return h
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rt.apiBaseURL+"/v1/internal/rewind/holds", bytes.NewReader(body))
+	if err != nil {
+		return h
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if pop, perr := grant.SignPoPV2(signer, req.Method, req.URL.Path, req.URL.Host, time.Now().UTC().Unix(), body); perr == nil {
+		req.Header.Set(grant.PoPHeaderName, pop)
+	}
+	cli := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return h
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusOK {
+		var out struct {
+			HoldID     string `json:"hold_id"`
+			ApproveURL string `json:"approve_url"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&out) == nil {
+			if out.HoldID != "" {
+				h.HoldID = out.HoldID
+			}
+			if out.ApproveURL != "" {
+				h.ApproveURL = out.ApproveURL
+			}
+		}
+	}
+	return h
+}
+
+func (rt *Runtime) uploadAndRegisterRewindBundle(g *grant.GrantPayload, art *pgproxy.SealedRewindArtifact) error {
+	if art == nil || len(art.GzipBytes) == 0 || g == nil {
+		return nil
+	}
+	// Always write local backup copy in recordingsDir first
+	if rt.recordingsDir != "" && grant.IsValidJTI(g.JTI) && grant.IsValidJTI(art.Bundle.RewindID) {
+		localPath := filepath.Join(rt.recordingsDir, fmt.Sprintf("%s.%s.rewind.json.gz", g.JTI, art.Bundle.RewindID))
+		if werr := os.WriteFile(localPath, art.GzipBytes, 0o600); werr != nil {
+			return fmt.Errorf("write local rewind bundle: %w", werr)
+		}
+	}
+
+	var uploadedBucket, uploadedKey string
+	// Mode A: Customer BYO AWS S3 WORM Object Lock
+	if rt.s3Uploader != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		key := fmt.Sprintf("rewind/%s/%s/%s.rewind.json.gz", g.OrgID, g.JTI, art.Bundle.RewindID)
+		if _, err := rt.s3Uploader.PutWORMObject(ctx, key, art.GzipBytes); err != nil {
+			return fmt.Errorf("BYO S3 WORM rewind upload failed: %w", err)
+		}
+		uploadedBucket = rt.s3Uploader.Bucket
+		uploadedKey = key
+	} else if rt.apiBaseURL != "" && rt.clientCertPEM != nil && rt.clientSigner != nil {
+		// Mode B: Managed S3 presigned upload
+		certPEM := string(rt.clientCertPEM())
+		signer := rt.clientSigner()
+		if certPEM != "" && signer != nil {
+			sum := sha256.Sum256(art.GzipBytes)
+			shaB64 := base64.StdEncoding.EncodeToString(sum[:])
+			reqBody, _ := json.Marshal(map[string]any{
+				"client_cert_pem": certPEM,
+				"rewind_id":       art.Bundle.RewindID,
+				"session_jti":     g.JTI,
+				"sha256_b64":      shaB64,
+				"content_length":  len(art.GzipBytes),
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			urlReq, err := http.NewRequestWithContext(ctx, http.MethodPost, rt.apiBaseURL+"/v1/internal/rewind/upload-url", bytes.NewReader(reqBody))
+			if err != nil {
+				return err
+			}
+			urlReq.Header.Set("Content-Type", "application/json")
+			if pop, perr := grant.SignPoPV2(signer, urlReq.Method, urlReq.URL.Path, urlReq.URL.Host, time.Now().UTC().Unix(), reqBody); perr == nil {
+				urlReq.Header.Set(grant.PoPHeaderName, pop)
+			}
+			cli := &http.Client{
+				Timeout: 20 * time.Second,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+			resp, err := cli.Do(urlReq)
+			if err != nil {
+				return fmt.Errorf("request Managed S3 rewind upload URL: %w", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				return fmt.Errorf("Managed S3 rewind upload-url HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawErr)))
+			}
+			var presigned struct {
+				Bucket string `json:"bucket"`
+				Key    string `json:"key"`
+				PutURL string `json:"put_url"`
+			}
+			if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&presigned); err != nil {
+				return err
+			}
+			if !isValidAWSManagedS3PutURL(presigned.PutURL) {
+				return errors.New("refusing untrusted Managed S3 rewind put_url host")
+			}
+			putReq, err := http.NewRequestWithContext(ctx, http.MethodPut, presigned.PutURL, bytes.NewReader(art.GzipBytes))
+			if err != nil {
+				return err
+			}
+			putReq.ContentLength = int64(len(art.GzipBytes))
+			putReq.Header.Set("x-amz-checksum-sha256", shaB64)
+			putResp, err := (&http.Client{Timeout: 20 * time.Second}).Do(putReq)
+			if err != nil {
+				return fmt.Errorf("PUT Managed S3 rewind bundle: %w", err)
+			}
+			_ = putResp.Body.Close()
+			if putResp.StatusCode < 200 || putResp.StatusCode >= 300 {
+				return fmt.Errorf("Managed S3 rewind PUT returned HTTP %d", putResp.StatusCode)
+			}
+			uploadedBucket = presigned.Bucket
+			uploadedKey = presigned.Key
+		}
+	}
+
+	// Register rewind point metadata with Control Plane
+	if rt.apiBaseURL != "" && rt.clientCertPEM != nil && rt.clientSigner != nil {
+		certPEM := string(rt.clientCertPEM())
+		signer := rt.clientSigner()
+		if certPEM != "" && signer != nil {
+			opSet := make(map[string]bool)
+			tblSet := make(map[string]bool)
+			var ops, tbls []string
+			for _, st := range art.Bundle.Steps {
+				if !opSet[st.Op] {
+					opSet[st.Op] = true
+					ops = append(ops, st.Op)
+				}
+				fqn := st.Schema + "." + st.Table
+				if !tblSet[fqn] {
+					tblSet[fqn] = true
+					tbls = append(tbls, fqn)
+				}
+			}
+			regBody, _ := json.Marshal(map[string]any{
+				"client_cert_pem": certPEM,
+				"rewind_id":       art.Bundle.RewindID,
+				"session_jti":     g.JTI,
+				"target_id":       g.TargetID,
+				"actor_email":     g.ContractorEmail,
+				"operations":      ops,
+				"tables":          tbls,
+				"total_rows":      art.Bundle.TotalRows,
+				"bundle_sha256":   art.GzipSHA256Hex,
+				"bundle_bytes":    len(art.GzipBytes),
+				"s3_bucket":       uploadedBucket,
+				"s3_key":          uploadedKey,
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			regReq, err := http.NewRequestWithContext(ctx, http.MethodPost, rt.apiBaseURL+"/v1/internal/rewind/register", bytes.NewReader(regBody))
+			if err == nil {
+				regReq.Header.Set("Content-Type", "application/json")
+				if pop, perr := grant.SignPoPV2(signer, regReq.Method, regReq.URL.Path, regReq.URL.Host, time.Now().UTC().Unix(), regBody); perr == nil {
+					regReq.Header.Set(grant.PoPHeaderName, pop)
+				}
+				cli := &http.Client{
+					Timeout: 10 * time.Second,
+					CheckRedirect: func(*http.Request, []*http.Request) error {
+						return http.ErrUseLastResponse
+					},
+				}
+				if resp, derr := cli.Do(regReq); derr == nil {
+					_ = resp.Body.Close()
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // lockedTimingTranscript line-buffers terminal output (stdout + stderr) so character-by-character PTY echoes
@@ -1235,7 +1460,7 @@ func (rt *Runtime) startConnectorHeartbeatLoop(ctx context.Context) {
 			"client_cert_pem": string(certPEM),
 			"relay_region":    rt.relayRegion,
 			"active_sessions": activeCnt,
-			"version":         "v1.3.0",
+			"version":         "v1.4.0",
 		})
 		req, err := http.NewRequestWithContext(hCtx, http.MethodPost, rt.apiBaseURL+"/v1/internal/connectors/heartbeat", bytes.NewReader(body))
 		if err != nil {

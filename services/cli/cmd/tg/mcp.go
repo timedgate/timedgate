@@ -18,9 +18,14 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/timedgate/timedgate/pkg/grant"
+	"github.com/timedgate/timedgate/pkg/rewind"
 )
 
 const (
@@ -87,13 +92,31 @@ type mcpSSHDiagnosticResult struct {
 	ScrubbedSecret bool   `json:"scrubbed_secrets_or_pii"`
 }
 
+type mcpPostgresMutateResult struct {
+	TargetName       string           `json:"target_name"`
+	RequestID        string           `json:"request_id"`
+	GrantJTI         string           `json:"grant_jti"`
+	Encryption       string           `json:"encryption"`
+	Status           string           `json:"status"` // "committed" | "dry_run_rolled_back" | "approval_hold"
+	CommandTag       string           `json:"command_tag,omitempty"`
+	RowsAffected     int64            `json:"rows_affected"`
+	RewindID         string           `json:"rewind_id,omitempty"`
+	BundleSHA256     string           `json:"bundle_sha256,omitempty"`
+	ApprovalHold     map[string]any   `json:"approval_hold,omitempty"`
+	ReturningColumns []string         `json:"returning_columns,omitempty"`
+	ReturningRows    []map[string]any `json:"returning_rows,omitempty"`
+	RedactedValues   int              `json:"redacted_values,omitempty"`
+}
+
 type mcpServer struct {
-	cfg             cliConfig
-	hostKeyFP       string
-	errOut          io.Writer
-	writeMu         sync.Mutex
-	queryPostgresFn func(ctx context.Context, cfg cliConfig, reqSummary requestSummary, hostKeyFP, sqlText string, maxRows int) (*mcpPostgresQueryResult, error)
-	execSSHDiagFn   func(ctx context.Context, cfg cliConfig, reqSummary requestSummary, hostKeyFP, command string) (*mcpSSHDiagnosticResult, error)
+	cfg              cliConfig
+	hostKeyFP        string
+	errOut           io.Writer
+	writeMu          sync.Mutex
+	queryPostgresFn  func(ctx context.Context, cfg cliConfig, reqSummary requestSummary, hostKeyFP, sqlText string, maxRows int) (*mcpPostgresQueryResult, error)
+	mutatePostgresFn func(ctx context.Context, cfg cliConfig, reqSummary requestSummary, hostKeyFP, sqlText string, dryRun bool, approvalToken string) (*mcpPostgresMutateResult, error)
+	rewindPostgresFn func(ctx context.Context, cfg cliConfig, reqSummary requestSummary, hostKeyFP, rewindID string, dryRun, skipConflicts bool) (*rewind.ApplyResult, error)
+	execSSHDiagFn    func(ctx context.Context, cfg cliConfig, reqSummary requestSummary, hostKeyFP, command string) (*mcpSSHDiagnosticResult, error)
 }
 
 func newMCPServer(cfg cliConfig, hostKeyFP string, errOut io.Writer) *mcpServer {
@@ -101,11 +124,13 @@ func newMCPServer(cfg cliConfig, hostKeyFP string, errOut io.Writer) *mcpServer 
 		errOut = io.Discard
 	}
 	return &mcpServer{
-		cfg:             cfg,
-		hostKeyFP:       hostKeyFP,
-		errOut:          errOut,
-		queryPostgresFn: executeMCPPostgresQuery,
-		execSSHDiagFn:   executeMCPSSHDiagnostic,
+		cfg:              cfg,
+		hostKeyFP:        hostKeyFP,
+		errOut:           errOut,
+		queryPostgresFn:  executeMCPPostgresQuery,
+		mutatePostgresFn: executeMCPPostgresMutate,
+		rewindPostgresFn: executeMCPPostgresRewind,
+		execSSHDiagFn:    executeMCPSSHDiagnostic,
 	}
 }
 
@@ -123,8 +148,8 @@ Security Guardrails:
   - mvdan.cc/sh/v3 positive-allowlist AST sandbox blocks shell writes, redirects, subshells, and env dumps
 
 Quickstart (Claude Code):
-  export TG_TOKEN="tg_agt_..."
-  claude mcp add timedgate -- tg mcp`)
+  env -u TG_TOKEN -u TG_API_KEY TG_CONFIG_FILE="$HOME/.config/timedgate/agent.json" tg login --token-stdin < "$HOME/.config/timedgate/agent.tok"
+  claude mcp add --transport stdio --scope user timedgate -- env -u TG_TOKEN -u TG_API_KEY TG_CONFIG_FILE="$HOME/.config/timedgate/agent.json" tg mcp`)
 		return
 	}
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
@@ -441,6 +466,58 @@ func mcpToolsCatalog() []map[string]any {
 				},
 			},
 		},
+		{
+			"name":        "timedgate_mutate_postgres",
+			"description": "Execute a single-table Guarded DML statement (INSERT, UPDATE ... WHERE, or DELETE ... WHERE) on a PostgreSQL grant with db_write_policy.mode=guarded_dml. Captures pre/post-images inside a VPC savepoint, seals an immutable Rewind point on commit, and enforces blast-radius row thresholds (holding 11..500 rows for Slack/Passkey approval).",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"target_or_request_id", "sql"},
+				"properties": map[string]any{
+					"target_or_request_id": map[string]any{
+						"type":        "string",
+						"description": "Approved guarded_dml PostgreSQL request UUID or target name/UUID",
+					},
+					"sql": map[string]any{
+						"type":        "string",
+						"description": "Single-table INSERT, UPDATE ... WHERE, or DELETE ... WHERE statement (DDL, TRUNCATE, COPY, multi-statement SQL, and UPDATE/DELETE without WHERE are hard-blocked)",
+					},
+					"dry_run": map[string]any{
+						"type":        "boolean",
+						"description": "When true, runs inside a transaction and rolls back after measuring affected row count without committing",
+					},
+					"approval_token": map[string]any{
+						"type":        "string",
+						"description": "Optional base64url MutationApprovalEnvelope returned after a human approves a 11..500-row blast-radius hold",
+					},
+				},
+			},
+		},
+		{
+			"name":        "timedgate_rewind_postgres",
+			"description": "Surgically undo a previously committed PostgreSQL mutation by rewind_id using reverse-order optimistic Compare-And-Swap (IS NOT DISTINCT FROM) in <1s without database downtime. Halts safely with a PII-scrubbed 3-way conflict diff if concurrent production writes modified any row.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"target_or_request_id", "rewind_id"},
+				"properties": map[string]any{
+					"target_or_request_id": map[string]any{
+						"type":        "string",
+						"description": "Approved PostgreSQL request UUID or target name/UUID",
+					},
+					"rewind_id": map[string]any{
+						"type":        "string",
+						"description": "Rewind point ID (e.g. rw_1800000_abcd) returned by timedgate_mutate_postgres",
+					},
+					"dry_run": map[string]any{
+						"type":        "boolean",
+						"description": "When true, previews the reverse-order CAS rewind plan without modifying rows",
+					},
+					"skip_conflicts": map[string]any{
+						"type":        "boolean",
+						"description": "When true, rewinds non-conflicting rows while leaving concurrently modified rows untouched (default false = atomic rollback on any conflict)",
+					},
+				},
+			},
+		},
 	}
 }
 
@@ -479,12 +556,13 @@ func (s *mcpServer) handleToolCall(ctx context.Context, name string, rawArgs jso
 		}
 		envFilter := strings.ToLower(strings.TrimSpace(args.Environment))
 		type safeTarget struct {
-			ID          string `json:"id"`
-			Name        string `json:"name"`
-			Environment string `json:"environment"`
-			Protocol    string `json:"protocol"`
-			MaxTTLSec   int    `json:"max_ttl_sec"`
-			DBReadOnly  bool   `json:"db_read_only"`
+			ID            string               `json:"id"`
+			Name          string               `json:"name"`
+			Environment   string               `json:"environment"`
+			Protocol      string               `json:"protocol"`
+			MaxTTLSec     int                  `json:"max_ttl_sec"`
+			DBReadOnly    bool                 `json:"db_read_only"`
+			DBWritePolicy *grant.DBWritePolicy `json:"db_write_policy,omitempty"`
 		}
 		out := make([]safeTarget, 0, len(res.Targets))
 		for _, t := range res.Targets {
@@ -495,16 +573,25 @@ func (s *mcpServer) handleToolCall(ctx context.Context, name string, rawArgs jso
 				continue
 			}
 			ttl := t.MaxTTLSec
-			if strings.HasPrefix(s.cfg.Token, "tg_agt_") && (ttl <= 0 || ttl > 3600) {
+			isAgentTok := strings.HasPrefix(s.cfg.Token, "tg_agt_")
+			if isAgentTok && (ttl <= 0 || ttl > 3600) {
 				ttl = 3600
 			}
+			effRO := t.DBReadOnly
+			var effWP *grant.DBWritePolicy
+			if !t.DBReadOnly && t.DBWritePolicy != nil && t.DBWritePolicy.Mode == grant.DBWriteModeGuardedDML {
+				effWP = t.DBWritePolicy
+			} else if isAgentTok {
+				effRO = true
+			}
 			out = append(out, safeTarget{
-				ID:          t.ID,
-				Name:        t.Name,
-				Environment: t.Environment,
-				Protocol:    t.Protocol,
-				MaxTTLSec:   ttl,
-				DBReadOnly:  true,
+				ID:            t.ID,
+				Name:          t.Name,
+				Environment:   t.Environment,
+				Protocol:      t.Protocol,
+				MaxTTLSec:     ttl,
+				DBReadOnly:    effRO,
+				DBWritePolicy: effWP,
 			})
 		}
 		return mcpSuccessJSON(map[string]any{
@@ -649,6 +736,56 @@ func (s *mcpServer) handleToolCall(ctx context.Context, name string, rawArgs jso
 			return mcpErrorText(fmt.Sprintf("SSH diagnostic execution failed: %v", err))
 		}
 		return mcpSuccessJSON(out)
+
+	case "timedgate_mutate_postgres":
+		var args struct {
+			TargetOrRequestID string `json:"target_or_request_id"`
+			SQL               string `json:"sql"`
+			DryRun            bool   `json:"dry_run"`
+			ApprovalToken     string `json:"approval_token"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpErrorText("invalid arguments JSON for timedgate_mutate_postgres")
+		}
+		if err := validateGuardedMCPMutationSQL(args.SQL, args.ApprovalToken); err != nil {
+			return mcpErrorText(fmt.Sprintf("Guarded DML preflight blocked statement: %v", err))
+		}
+		resolved, err := resolveActiveApprovedRequest(s.cfg, args.TargetOrRequestID, "postgres")
+		if err != nil {
+			return mcpErrorText(fmt.Sprintf("resolve approved PostgreSQL grant: %v", err))
+		}
+		mCtx, cancel := context.WithTimeout(ctx, mcpDiagnosticTimeout+10*time.Second)
+		defer cancel()
+		out, err := s.mutatePostgresFn(mCtx, s.cfg, resolved, s.hostKeyFP, strings.TrimSpace(args.SQL), args.DryRun, strings.TrimSpace(args.ApprovalToken))
+		if err != nil {
+			return mcpErrorText(fmt.Sprintf("PostgreSQL Guarded DML failed: %v", err))
+		}
+		return mcpSuccessJSON(out)
+
+	case "timedgate_rewind_postgres":
+		var args struct {
+			TargetOrRequestID string `json:"target_or_request_id"`
+			RewindID          string `json:"rewind_id"`
+			DryRun            bool   `json:"dry_run"`
+			SkipConflicts     bool   `json:"skip_conflicts"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return mcpErrorText("invalid arguments JSON for timedgate_rewind_postgres")
+		}
+		if strings.TrimSpace(args.RewindID) == "" {
+			return mcpErrorText("rewind_id is required")
+		}
+		resolved, err := resolveActiveApprovedRequest(s.cfg, args.TargetOrRequestID, "postgres")
+		if err != nil {
+			return mcpErrorText(fmt.Sprintf("resolve approved PostgreSQL grant: %v", err))
+		}
+		rCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		out, err := s.rewindPostgresFn(rCtx, s.cfg, resolved, s.hostKeyFP, strings.TrimSpace(args.RewindID), args.DryRun, args.SkipConflicts)
+		if err != nil {
+			return mcpErrorText(fmt.Sprintf("PostgreSQL Rewind failed: %v", err))
+		}
+		return mcpSuccessJSON(scrubRewindApplyResultForMCP(out))
 
 	default:
 		return mcpErrorText(fmt.Sprintf("unknown TimedGate MCP tool %q", name))
@@ -959,4 +1096,470 @@ func executeMCPSSHDiagnostic(ctx context.Context, cfg cliConfig, resolved reques
 		Truncated:      outTrunc || errTrunc,
 		ScrubbedSecret: scrubbed,
 	}, nil
+}
+
+// ---------------------------------------------------------------------------
+// v1.4 TimedGate Rewind: Scoped Guarded DML & Surgical Optimistic-CAS Rewind
+// ---------------------------------------------------------------------------
+
+func isStrictBase64URL(s string) bool {
+	if len(s) == 0 || len(s) > 32768 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeMCPSQL(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", errors.New("SQL contains invalid UTF-8 bytes")
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", errors.New("SQL contains NUL bytes")
+	}
+	var out strings.Builder
+	sawSemi := false
+	n := len(raw)
+	for i := 0; i < n; {
+		ch := raw[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' || ch == '\v' {
+			out.WriteByte(' ')
+			i++
+			continue
+		}
+		if ch == '-' && i+1 < n && raw[i+1] == '-' {
+			i += 2
+			for i < n && raw[i] != '\n' && raw[i] != '\r' {
+				i++
+			}
+			out.WriteByte(' ')
+			continue
+		}
+		if ch == '/' && i+1 < n && raw[i+1] == '*' {
+			depth := 1
+			i += 2
+			for i < n && depth > 0 {
+				if raw[i] == '/' && i+1 < n && raw[i+1] == '*' {
+					depth++
+					i += 2
+				} else if raw[i] == '*' && i+1 < n && raw[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			if depth != 0 {
+				return "", errors.New("unclosed /* block comment")
+			}
+			out.WriteByte(' ')
+			continue
+		}
+		if sawSemi {
+			return "", errors.New("only one SQL statement per call is permitted")
+		}
+		if ch == ';' {
+			sawSemi = true
+			out.WriteByte(';')
+			i++
+			continue
+		}
+		if (ch == 'u' || ch == 'U') && i+2 < n && raw[i+1] == '&' && (raw[i+2] == '\'' || raw[i+2] == '"') {
+			return "", errors.New("Unicode-escaped SQL literals/identifiers (U&) are blocked")
+		}
+		if (ch == 'e' || ch == 'E') && i+1 < n && raw[i+1] == '\'' {
+			return "", errors.New("escape string literals (E'...') are blocked; use standard SQL single quotes")
+		}
+		if ch == '$' {
+			if i+1 >= n || raw[i+1] < '0' || raw[i+1] > '9' {
+				return "", errors.New("dollar-quoted SQL blocks ($$) are blocked")
+			}
+			out.WriteByte('$')
+			i++
+			for i < n && raw[i] >= '0' && raw[i] <= '9' {
+				out.WriteByte(raw[i])
+				i++
+			}
+			continue
+		}
+		if ch == '\'' {
+			i++
+			closed := false
+			for i < n {
+				if raw[i] == '\'' {
+					if i+1 < n && raw[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", errors.New("unclosed single-quoted string literal")
+			}
+			out.WriteString(" '' ")
+			continue
+		}
+		if ch == '"' {
+			i++
+			closed := false
+			var idBuf strings.Builder
+			for i < n {
+				if raw[i] == '"' {
+					if i+1 < n && raw[i+1] == '"' {
+						idBuf.WriteByte('"')
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				idBuf.WriteByte(raw[i])
+				i++
+			}
+			if !closed {
+				return "", errors.New("unclosed double-quoted identifier")
+			}
+			up := strings.ToUpper(strings.TrimSpace(idBuf.String()))
+			if isForbiddenSQLFunction(up) {
+				return "", fmt.Errorf("restricted PostgreSQL function %q is blocked", up)
+			}
+			out.WriteString(" " + idBuf.String() + " ")
+			continue
+		}
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch >= 0x80 {
+			start := i
+			i++
+			for i < n {
+				b := raw[i]
+				if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b >= 0x80 {
+					i++
+				} else {
+					break
+				}
+			}
+			word := raw[start:i]
+			if isForbiddenSQLFunction(strings.ToUpper(word)) {
+				return "", fmt.Errorf("restricted PostgreSQL function %q is blocked", word)
+			}
+			out.WriteString(word)
+			continue
+		}
+		out.WriteByte(ch)
+		i++
+	}
+	return out.String(), nil
+}
+
+func validateGuardedMCPMutationSQL(rawSQL, approvalTok string) error {
+	if tok := strings.TrimSpace(approvalTok); tok != "" && !isStrictBase64URL(tok) {
+		return errors.New("approval_token must be a strict base64url string")
+	}
+	trimmed := strings.TrimSpace(rawSQL)
+	if trimmed == "" {
+		return errors.New("SQL statement is empty")
+	}
+	if len(trimmed) > 32768 {
+		return errors.New("SQL statement exceeds 32 KiB MCP cap")
+	}
+	// Strip comments/strings using our existing MCP lexical helper to reject multi-statement ';', DDL, and missing WHERE
+	norm, err := normalizeMCPSQL(trimmed)
+	if err != nil {
+		return err
+	}
+	normNoSemi := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(norm), ";"))
+	if strings.Contains(normNoSemi, ";") {
+		return errors.New("only one SQL statement per call is permitted")
+	}
+	fields := strings.Fields(normNoSemi)
+	if len(fields) == 0 {
+		return errors.New("SQL statement is empty")
+	}
+	op := strings.ToUpper(fields[0])
+	if op != "INSERT" && op != "UPDATE" && op != "DELETE" {
+		return fmt.Errorf("timedgate_mutate_postgres permits only single-table INSERT, UPDATE, or DELETE (got %q)", op)
+	}
+	upperNorm := " " + strings.ToUpper(normNoSemi) + " "
+	for _, banned := range []string{" DROP ", " TRUNCATE ", " ALTER ", " CREATE ", " COPY ", " GRANT ", " REVOKE ", " CALL ", " MERGE "} {
+		if strings.Contains(upperNorm, banned) {
+			return fmt.Errorf("forbidden keyword%sinside Guarded DML", banned)
+		}
+	}
+	if (op == "UPDATE" || op == "DELETE") && !strings.Contains(upperNorm, " WHERE ") {
+		return fmt.Errorf("unbounded %s without an explicit WHERE clause is blocked", op)
+	}
+	return nil
+}
+
+func executeMCPPostgresMutate(
+	ctx context.Context,
+	cfg cliConfig,
+	resolved requestSummary,
+	hostKeyFP string,
+	sqlText string,
+	dryRun bool,
+	approvalToken string,
+) (*mcpPostgresMutateResult, error) {
+	encStream, lb, err := openE2EEDBStream(cfg, resolved.ID, resolved.TargetID, hostKeyFP, os.Stderr)
+	if err != nil {
+		return nil, err
+	}
+	defer encStream.Close()
+
+	var capturedNotice struct {
+		RewindID     string `json:"rewind_id"`
+		TotalRows    int    `json:"total_rows"`
+		BundleSHA256 string `json:"bundle_sha256"`
+	}
+	var noticeMu sync.Mutex
+
+	pgCfg, err := pgx.ParseConfig("postgres://timedgate@127.0.0.1:5432/timedgate?sslmode=disable")
+	if err != nil {
+		return nil, err
+	}
+	pgCfg.ConnectTimeout = mcpDiagnosticTimeout
+	pgCfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	pgCfg.RuntimeParams["application_name"] = "TimedGate-MCP"
+	pgCfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) {
+		if n == nil {
+			return
+		}
+		const prefix = "TG_REWIND_POINT: "
+		if idx := strings.Index(n.Message, prefix); idx >= 0 {
+			raw := n.Message[idx+len(prefix):]
+			noticeMu.Lock()
+			_ = json.Unmarshal([]byte(raw), &capturedNotice)
+			noticeMu.Unlock()
+		}
+	}
+
+	var dialOnce sync.Once
+	dialed := false
+	pgCfg.DialFunc = func(_ context.Context, _, _ string) (net.Conn, error) {
+		var c net.Conn
+		dialOnce.Do(func() {
+			dialed = true
+			c = &rwcNetConn{rwc: encStream}
+		})
+		if c == nil {
+			return nil, errors.New("single-mutation E2EE stream already consumed")
+		}
+		return c, nil
+	}
+
+	conn, err := pgx.ConnectConfig(ctx, pgCfg)
+	if err != nil {
+		if !dialed {
+			_ = encStream.Close()
+		}
+		return nil, err
+	}
+	defer conn.Close(ctx)
+
+	targetName := resolved.TargetName
+	jti := ""
+	if lb != nil {
+		if targetName == "" {
+			targetName = lb.TargetName
+		}
+		jti = lb.JTI
+	}
+
+	wireSQL := sqlText
+	if approvalToken != "" {
+		wireSQL = "/*tg_approval:" + approvalToken + "*/ " + sqlText
+	}
+
+	if dryRun {
+		if _, err := conn.Exec(ctx, "BEGIN"); err != nil {
+			return nil, err
+		}
+		defer func() { _, _ = conn.Exec(ctx, "ROLLBACK") }()
+	}
+
+	rows, qerr := conn.Query(ctx, wireSQL)
+	var retCols []string
+	var retRows []map[string]any
+	redactedTotal := 0
+	var cmdTag pgconn.CommandTag
+
+	if qerr == nil {
+		fdescs := rows.FieldDescriptions()
+		for _, fd := range fdescs {
+			retCols = append(retCols, fd.Name)
+		}
+		for rows.Next() {
+			if len(retRows) >= maxMCPPostgresRows {
+				break
+			}
+			vals, verr := rows.Values()
+			if verr != nil {
+				rows.Close()
+				return nil, verr
+			}
+			rm := make(map[string]any, len(retCols))
+			for i, col := range retCols {
+				var v any
+				if i < len(vals) {
+					v = vals[i]
+				}
+				cleanVal, rCnt := scrubMCPValue(col, v)
+				redactedTotal += rCnt
+				rm[col] = cleanVal
+			}
+			retRows = append(retRows, rm)
+		}
+		rows.Close()
+		qerr = rows.Err()
+		cmdTag = rows.CommandTag()
+	}
+
+	if qerr != nil {
+		const holdPrefix = "TG_APPROVAL_HOLD: "
+		msg := qerr.Error()
+		if idx := strings.Index(msg, holdPrefix); idx >= 0 {
+			rawJSON := msg[idx+len(holdPrefix):]
+			if endBrace := strings.LastIndexByte(rawJSON, '}'); endBrace >= 0 {
+				rawJSON = rawJSON[:endBrace+1]
+			}
+			var holdMap map[string]any
+			if jerr := json.Unmarshal([]byte(rawJSON), &holdMap); jerr == nil {
+				return &mcpPostgresMutateResult{
+					TargetName:   targetName,
+					RequestID:    resolved.ID,
+					GrantJTI:     jti,
+					Encryption:   "X25519+ChaCha20-Poly1305_E2EE_BlindRelay",
+					Status:       "approval_hold",
+					ApprovalHold: holdMap,
+				}, nil
+			}
+		}
+		return nil, qerr
+	}
+
+	if dryRun {
+		_, _ = conn.Exec(ctx, "ROLLBACK")
+		return &mcpPostgresMutateResult{
+			TargetName:       targetName,
+			RequestID:        resolved.ID,
+			GrantJTI:         jti,
+			Encryption:       "X25519+ChaCha20-Poly1305_E2EE_BlindRelay",
+			Status:           "dry_run_rolled_back",
+			CommandTag:       cmdTag.String(),
+			RowsAffected:     cmdTag.RowsAffected(),
+			ReturningColumns: retCols,
+			ReturningRows:    retRows,
+			RedactedValues:   redactedTotal,
+		}, nil
+	}
+
+	noticeMu.Lock()
+	rwID := capturedNotice.RewindID
+	rwSHA := capturedNotice.BundleSHA256
+	noticeMu.Unlock()
+
+	return &mcpPostgresMutateResult{
+		TargetName:       targetName,
+		RequestID:        resolved.ID,
+		GrantJTI:         jti,
+		Encryption:       "X25519+ChaCha20-Poly1305_E2EE_BlindRelay",
+		Status:           "committed",
+		CommandTag:       cmdTag.String(),
+		RowsAffected:     cmdTag.RowsAffected(),
+		RewindID:         rwID,
+		BundleSHA256:     rwSHA,
+		ReturningColumns: retCols,
+		ReturningRows:    retRows,
+		RedactedValues:   redactedTotal,
+	}, nil
+}
+
+func executeMCPPostgresRewind(
+	ctx context.Context,
+	cfg cliConfig,
+	resolved requestSummary,
+	hostKeyFP string,
+	rewindID string,
+	dryRun bool,
+	skipConflicts bool,
+) (*rewind.ApplyResult, error) {
+	bundle, _, err := loadVerifiedRewindBundle(cfg, rewindID, "", "")
+	if err != nil {
+		return nil, err
+	}
+	res, err := executeE2EERewind(ctx, cfg, resolved, hostKeyFP, bundle, rewind.ApplyOptions{
+		DryRun:             dryRun,
+		ForceSkipConflicts: skipConflicts,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !dryRun && !res.RolledBackOnConflict && bundle.RewindID != "" {
+		_ = apiDo(cfg, http.MethodPost, "/v1/rewind-points/"+rewindID+"/mark-applied", map[string]any{
+			"applied_rows":          res.AppliedRows,
+			"skipped_conflict_rows": res.SkippedConflictRows,
+		}, nil)
+	}
+	return res, nil
+}
+
+func scrubRawRowJSONForMCP(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return json.RawMessage(`"[REDACTED_UNPARSEABLE_ROW]"`)
+	}
+	clean := make(map[string]any, len(m))
+	for k, v := range m {
+		cv, _ := scrubMCPValue(k, v)
+		clean[k] = cv
+	}
+	out, err := json.Marshal(clean)
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+func scrubRewindApplyResultForMCP(res *rewind.ApplyResult) *rewind.ApplyResult {
+	if res == nil {
+		return nil
+	}
+	cp := *res
+	if len(res.PlannedSQL) > 0 {
+		cp.PlannedSQL = make([]string, len(res.PlannedSQL))
+		for i, s := range res.PlannedSQL {
+			cp.PlannedSQL[i] = scrubMCPText(s)
+		}
+	}
+	if len(res.Conflicts) > 0 {
+		cp.Conflicts = make([]rewind.ConflictDiff, len(res.Conflicts))
+		for i, c := range res.Conflicts {
+			cCopy := c
+			if len(c.PK) > 0 {
+				pkCopy := make(map[string]any, len(c.PK))
+				for k, v := range c.PK {
+					cv, _ := scrubMCPValue(k, v)
+					pkCopy[k] = cv
+				}
+				cCopy.PK = pkCopy
+			}
+			cCopy.BeforeAgent = scrubRawRowJSONForMCP(c.BeforeAgent)
+			cCopy.AfterAgent = scrubRawRowJSONForMCP(c.AfterAgent)
+			cCopy.CurrentLive = scrubRawRowJSONForMCP(c.CurrentLive)
+			cp.Conflicts[i] = cCopy
+		}
+	}
+	return &cp
 }

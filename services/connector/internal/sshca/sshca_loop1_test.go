@@ -615,6 +615,20 @@ func TestCA8_ZeroizeAndStrictKeyFilePermissions(t *testing.T) {
 	if _, err := LoadOrCreate("", keyPath, ""); err == nil {
 		t.Fatal("expected LoadOrCreate(keyFilePath) to reject 0644 private key file")
 	}
+	// Reject group-writable or owner-writable+group-readable 0640, while accepting read-only K8s fsGroup Secret 0440
+	if err := os.Chmod(keyPath, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreate("", keyPath, ""); err == nil {
+		t.Fatal("expected LoadOrCreate(keyFilePath) to reject 0640 private key file")
+	}
+	if err := os.Chmod(keyPath, 0o440); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreate("", keyPath, ""); err != nil {
+		t.Fatalf("expected LoadOrCreate(keyFilePath) to accept read-only 0440 K8s Secret projection, got %v", err)
+	}
+	_ = os.Chmod(keyPath, 0o600)
 }
 
 func TestCA7_LegacyBridgeSynchronizesSharedInspectCallback(t *testing.T) {

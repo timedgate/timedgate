@@ -2,6 +2,12 @@
 
 All notable changes to the TimedGate Open Edge (`tg` CLI, VPC Connector, cryptographic verification packages, Helm chart, and Terraform provider) are documented here.
 
+## [v1.4.0] - 2027-01
+
+- **TimedGate Rewind (`pkg/rewind`, `services/connector/internal/pgproxy`, `services/cli/cmd/tg`):** Added table-scoped Guarded DML (`DBWritePolicy.Mode == "guarded_dml"`) with `pg_catalog` primary-key introspection, `SAVEPOINT` pre-image capture across PostgreSQL Simple and Extended Query protocols (`Parse`/`Bind`/`Describe`/`Execute`), stripped `RETURNING to_jsonb` post-image capture, fail-closed S3 delta bundle sealing before `COMMIT`, and `<1s` reverse-order (`N -> 1`) optimistic-CAS SQL undo (`IS NOT DISTINCT FROM`).
+- **Blast-Radius Holds & Cryptographic Mutation Approvals (`pkg/grant`):** Added `MutationApprovalGrant` and `Verifier.VerifyMutationApproval` so `1..10`-row mutations auto-commit with pre-images, `11..500`-row mutations roll back in `<5ms` with zero locks pending human peer co-signing, and `501+` rows, DDL, `TRUNCATE`, `COPY`, and `WHERE`-less updates hard-block.
+- **CLI & MCP Rewind Tooling (`tg rewind` & `tg mcp`):** Added `tg rewind <list|preview|apply>` plus `timedgate_mutate_postgres` and `timedgate_rewind_postgres` MCP tools with workstation PII/secret scrubbing on 3-way concurrent modification conflict diffs.
+
 ## [v1.3.0] - 2026-12
 
 - **Open-Source Edge Release (`Apache-2.0`):** Published `pkg/e2ee`, `pkg/grant`, `pkg/awsauth`, `services/cli` (`tg`), `services/connector`, Production Helm Chart (`1.3.0`), and Terraform Provider (`1.3.0`) under `github.com/timedgate/timedgate`.

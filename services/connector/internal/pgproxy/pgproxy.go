@@ -24,6 +24,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/timedgate/timedgate/pkg/grant"
 )
 
 const (
@@ -78,17 +80,25 @@ var (
 
 // Options configures a single zero-custody PostgreSQL v3 wire-protocol session.
 type Options struct {
-	Username         string
-	Password         []byte
-	DefaultDB        string
-	TargetHost       string
-	CertFingerprint  string // Optional pinned SHA-256 hex fingerprint (leaf cert DER or SPKI DER)
-	AllowInsecureTLS bool   // Explicit opt-in for self-signed dev DBs without CertFingerprint
-	ReadOnly         bool
-	AutoKillCrit     bool
-	UseUpstreamTLS   bool
-	KillCh           <-chan struct{}
-	OnQuery          func(elapsedMs int64, sqlText string, blocked bool, critical bool)
+	Username            string
+	Password            []byte
+	DefaultDB           string
+	TargetHost          string
+	CertFingerprint     string // Optional pinned SHA-256 hex fingerprint (leaf cert DER or SPKI DER)
+	AllowInsecureTLS    bool   // Explicit opt-in for self-signed dev DBs without CertFingerprint
+	ReadOnly            bool
+	AutoKillCrit        bool
+	UseUpstreamTLS      bool
+	KillCh              <-chan struct{}
+	OnQuery             func(elapsedMs int64, sqlText string, blocked bool, critical bool)
+	WritePolicy         *grant.DBWritePolicy
+	ActiveGrant         *grant.GrantPayload
+	GrantVerifier       *grant.Verifier
+	CatalogCache        *TableCatalogCache
+	OnApprovalHold      func(hold ApprovalHoldNotice) ApprovalHoldNotice
+	LookupApprovedToken func(sqlSHA256 string) *MutationApprovalEnvelope
+	OnRewindBundle      func(artifact *SealedRewindArtifact) error
+	EmitRewindNotices   bool // Emits PG NoticeResponse ('N') `TG_REWIND_POINT: {...}` before CommandComplete (auto-enabled for TimedGate-MCP)
 }
 
 // ServeSession bridges a downstream `psql` / GUI client (`clientConn`) to an upstream PostgreSQL
@@ -200,6 +210,14 @@ func ServeSession(clientConn, upstreamConn net.Conn, opts Options) (termReason s
 	}
 	if _, err := clientConn.Write(postAuthFrames); err != nil {
 		return "error", err
+	}
+
+	// 4b. v1.4 TimedGate Rewind Guarded DML mode: run deterministic synchronous savepoint + pre-image wire proxy.
+	if !opts.ReadOnly && opts.WritePolicy != nil && opts.WritePolicy.Mode == grant.DBWriteModeGuardedDML {
+		if strings.EqualFold(strings.TrimSpace(startupParams["application_name"]), "TimedGate-MCP") {
+			opts.EmitRewindNotices = true
+		}
+		return serveGuardedDMLSession(clientConn, upConn, opts, start, &killedReason)
 	}
 
 	// 5. Bidirectional v3 Wire Proxy: Upstream -> Client (frame-atomic + ParameterStatus monitor), Client -> Upstream (allowlist firewall)

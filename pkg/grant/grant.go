@@ -71,9 +71,10 @@ type GrantPayload struct {
 	MaxIdleSec       int    `json:"max_idle_sec"`
 	ClipboardPolicy     string `json:"clipboard_policy"`
 	FileTransfer        string `json:"file_transfer"`
-	AutoKillCritical    bool   `json:"auto_kill_critical,omitempty"` // Active SSH IPS: sever socket <5ms on CRITICAL command
-	DBReadOnly          bool   `json:"db_read_only,omitempty"`       // PostgreSQL wire firewall: block DDL/DML/COPY mutations
-	SSHPrincipal        string `json:"ssh_principal,omitempty"`      // Optional OpenSSH ephemeral CA target principal (e.g. ubuntu)
+	AutoKillCritical    bool           `json:"auto_kill_critical,omitempty"` // Active SSH IPS: sever socket <5ms on CRITICAL command
+	DBReadOnly          bool           `json:"db_read_only,omitempty"`       // PostgreSQL wire firewall: block DDL/DML/COPY mutations
+	DBWritePolicy       *DBWritePolicy `json:"db_write_policy,omitempty"`    // v1.4 TimedGate Rewind: scoped guarded DML + pre-image policy
+	SSHPrincipal        string         `json:"ssh_principal,omitempty"`      // Optional OpenSSH ephemeral CA target principal (e.g. ubuntu)
 	RequiredApprovals   int    `json:"required_approvals,omitempty"` // 1 (default) or 2 (2-of-N dual-approver cryptographic quorum)
 	SecondApproverEmail string `json:"second_approver_email,omitempty"`
 	AllowMultiStream    bool   `json:"allow_multi_stream,omitempty"` // Explicit opt-in for multi-stream CLI tickets (tg ssh / tg db)
@@ -598,6 +599,14 @@ func (v *Verifier) verifySessionGrantInternal(rawJSON []byte, proof ApproverProo
 	// 4. Protocol allowlist (VNC/Telnet strictly blocked; RDP, SSH, and PostgreSQL wire-proxy allowed)
 	if g.Protocol != "rdp" && g.Protocol != "ssh" && g.Protocol != "postgres" {
 		return nil, 0, fmt.Errorf("forbidden protocol %q (only rdp/ssh/postgres allowed)", g.Protocol)
+	}
+	if g.DBWritePolicy != nil {
+		if g.Protocol != "postgres" {
+			return nil, 0, fmt.Errorf("db_write_policy is only valid for postgres grants (got protocol %q)", g.Protocol)
+		}
+		if err := ValidateDBWritePolicy(g.DBWritePolicy, g.DBReadOnly); err != nil {
+			return nil, 0, fmt.Errorf("invalid db_write_policy: %w", err)
+		}
 	}
 	if cliStreamID != "" {
 		if !g.AllowMultiStream {

@@ -33,7 +33,7 @@ import (
 )
 
 const (
-	tgVersion           = "1.3.0"
+	tgVersion           = "1.4.0"
 	maxAPIResponseBytes = 2 * 1024 * 1024
 	maxLocalDBConns     = 16
 )
@@ -172,6 +172,7 @@ func loadConfig() (cliConfig, error) {
 		APIURL:      "https://api.timedgate.com",
 		RelayWSSURL: "wss://wss-east.timedgate.com",
 	}
+	explicitCfgFile := strings.TrimSpace(os.Getenv("TG_CONFIG_FILE")) != ""
 	if p, err := configPath(); err == nil {
 		if b, rerr := os.ReadFile(p); rerr == nil {
 			_ = json.Unmarshal(b, &cfg)
@@ -184,10 +185,14 @@ func loadConfig() (cliConfig, error) {
 	if v := strings.TrimSpace(os.Getenv("TG_RELAY_WSS_URL")); v != "" {
 		cfg.RelayWSSURL = v
 	}
-	if v := strings.TrimSpace(os.Getenv("TG_API_KEY")); v != "" {
-		cfg.Token = v
-	} else if v := strings.TrimSpace(os.Getenv("TG_TOKEN")); v != "" {
-		cfg.Token = v
+	// When TG_CONFIG_FILE is explicitly pinned (e.g. an isolated 0600 tg_agt_* file for `tg mcp`),
+	// preserve the token from that explicit file so ambient shell TG_API_KEY / TG_TOKEN never hijacks it.
+	if !(explicitCfgFile && strings.TrimSpace(cfg.Token) != "") {
+		if v := strings.TrimSpace(os.Getenv("TG_API_KEY")); v != "" {
+			cfg.Token = v
+		} else if v := strings.TrimSpace(os.Getenv("TG_TOKEN")); v != "" {
+			cfg.Token = v
+		}
 	}
 	cfg.APIURL = strings.TrimRight(strings.TrimSpace(cfg.APIURL), "/")
 	cfg.RelayWSSURL = strings.TrimRight(strings.TrimSpace(cfg.RelayWSSURL), "/")
@@ -274,6 +279,8 @@ func main() {
 		cmdDB(os.Args[2:])
 	case "mcp":
 		cmdMCP(os.Args[2:])
+	case "rewind":
+		cmdRewind(os.Args[2:])
 	case "agent-token":
 		cmdAgentToken(os.Args[2:])
 	default:
@@ -294,6 +301,7 @@ Usage:
   tg ssh [--host-key-fingerprint SHA256:...] <approved-request-id-or-target> [-- <command>]
   tg proxy-ssh <approved-request-id-or-%h-target>   (OpenSSH / scp / sftp / VS Code Remote-SSH ProxyCommand)
   tg db [--host-key-fingerprint SHA256:...] <approved-request-id-or-target> [--listen 127.0.0.1:15432]
+  tg rewind <list | preview | apply> [rewind-id]    (Surgical <1s optimistic-CAS PostgreSQL row undo)
   tg mcp [--host-key-fingerprint SHA256:...]        (Zero-Custody MCP stdio server for Claude Code / Cursor / SRE agents)
   tg agent-token <list | revoke>
   tg version
@@ -630,13 +638,14 @@ func cmdAgentToken(args []string) {
 }
 
 type targetItem struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Host        string `json:"host"`
-	Environment string `json:"environment"`
-	Protocol    string `json:"protocol"`
-	MaxTTLSec   int    `json:"max_ttl_sec"`
-	DBReadOnly  bool   `json:"db_read_only"`
+	ID            string               `json:"id"`
+	Name          string               `json:"name"`
+	Host          string               `json:"host"`
+	Environment   string               `json:"environment"`
+	Protocol      string               `json:"protocol"`
+	MaxTTLSec     int                  `json:"max_ttl_sec"`
+	DBReadOnly    bool                 `json:"db_read_only"`
+	DBWritePolicy *grant.DBWritePolicy `json:"db_write_policy,omitempty"`
 }
 
 func cmdTargets(args []string) {
@@ -664,6 +673,8 @@ func cmdTargets(args []string) {
 		guard := "-"
 		if t.DBReadOnly {
 			guard = "read-only-sql"
+		} else if t.DBWritePolicy != nil && t.DBWritePolicy.Mode == grant.DBWriteModeGuardedDML {
+			guard = "guarded-dml-rewind"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%dm\t%s\n", t.ID, t.Name, t.Environment, strings.ToUpper(t.Protocol), t.MaxTTLSec/60, guard)
 	}
@@ -1917,7 +1928,7 @@ func cmdDB(args []string) {
 	}
 	psqlCmd, connURI := formatDBConnectStrings(pgPassPath, boundHost, uriHost, actualPort)
 	fmt.Printf("TimedGate Zero-Custody PostgreSQL Listener ready for %s (request=%s)\n", targetLabel, resolved.ID)
-	fmt.Printf("End-to-End Encrypted (X25519 + ChaCha20-Poly1305) — Relay cannot read queries or results.\n")
+	fmt.Printf("End-to-End Encrypted (X25519 + ChaCha20-Poly1305) - Relay cannot read queries or results.\n")
 	fmt.Printf("Supports psql + multi-connection GUI clients (DataGrip / DBeaver / TablePlus).\n\n")
 	fmt.Printf("Connect with psql (zero shell-history password leak via 0600 PGPASSFILE):\n  %s\n\n", psqlCmd)
 	fmt.Printf("GUI / Connection URI (password stored in %s):\n  %s\n", pgPassPath, connURI)

@@ -499,6 +499,18 @@ func TestSaveConfigAtomic0600AndDir0700AndFailClosedConfigPath(t *testing.T) {
 	if _, err := configPath(); err == nil {
 		t.Fatal("expected configPath() to fail closed when HOME is empty")
 	}
+
+	// Explicit TG_CONFIG_FILE token must NOT be hijacked by ambient TG_API_KEY or TG_TOKEN in parent shell
+	t.Setenv("TG_CONFIG_FILE", cfgFile)
+	t.Setenv("TG_API_KEY", "tg_live_ambient_hijack")
+	t.Setenv("TG_TOKEN", "tg_pat_ambient_hijack")
+	loaded, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig with explicit TG_CONFIG_FILE: %v", err)
+	}
+	if loaded.Token != "tg_pat_secret" {
+		t.Fatalf("expected explicit TG_CONFIG_FILE token to win over ambient env vars, got %q", loaded.Token)
+	}
 }
 
 // [P1-5] resolveActiveApprovedRequest propagates 401/403, filters protocol & expiry, and extractGrantExpiry
@@ -688,8 +700,8 @@ func TestCLIArgParsingEdgeCases(t *testing.T) {
 }
 
 func TestDBArgParsingAndVersion(t *testing.T) {
-	if tgVersion != "1.3.0" {
-		t.Fatalf("expected tgVersion 1.3.0, got %q", tgVersion)
+	if tgVersion != "1.4.0" {
+		t.Fatalf("expected tgVersion 1.4.0, got %q", tgVersion)
 	}
 	req, listen, fp, help, err := parseDBArgs([]string{"--host-key-fingerprint", "SHA256:abc123", "prod-db", "--listen", "127.0.0.1:15433"})
 	if err != nil || help || req != "prod-db" || listen != "127.0.0.1:15433" || fp != "SHA256:abc123" {
